@@ -1582,6 +1582,23 @@ def add_parsers(sub, common, swing_common):
     p.set_defaults(out="trader/flow-research.json")
     p.add_argument("--workers", type=int, default=bd.WORKERS)
     p.add_argument("--finra-dir", default="trader/cache/finra")
+    p = sub.add_parser("invest", help="VALUE / DIVIDEND / GROWTH / QUALITY lists for holds of 2-5 months "
+                                      "(SEC filings point in time; one research-chosen order each; nobody dropped)")
+    common(p, 5.0, 1000000)
+    swing_common(p)
+    p.set_defaults(out="trader/invest.json", show=10)
+    p.add_argument("--invest-dir", default="trader/cache/invest")
+    p.add_argument("--workers", type=int, default=bd.WORKERS)
+    p.add_argument("--facts-max-age", type=int, default=7, help="refetch a company's SEC facts after N days")
+    p = sub.add_parser("invest-research", help="research: VALUE / DIVIDEND / GROWTH / QUALITY metrics vs the "
+                                               "next 40-105 sessions, point in time from SEC filing dates")
+    common(p, 5.0, 1000000)
+    swing_common(p)
+    p.set_defaults(out="trader/invest-research.json")
+    p.add_argument("--invest-dir", default="trader/cache/invest")
+    p.add_argument("--processes", type=int, default=4)
+    p.add_argument("--end", help="last month start to use (YYYY-MM-DD; default today)")
+    p.add_argument("--dump", metavar="FILE", help="also write the monthly records (pickle) for follow-up checks")
     p = sub.add_parser("bottom-av", help="BOTTOM_REVERSAL: today's Alpha Vantage share for the candidates of "
                                          "trader/bottom.json (daily limit, store kept across days)")
     p.add_argument("--bottom", default="trader/bottom.json")
@@ -1613,4 +1630,7 @@ def add_parsers(sub, common, swing_common):
     br.scan, br.bottom = scan, sys.modules[__name__]
     return {"bottom": cmd_bottom, "bottom-history": cmd_history, "report": cmd_report,
             "bottom-research": br.cmd_research, "bottom-stage": br.cmd_stage, "bottom-av": cmd_av, "bottom-stability": br.cmd_stability,
-            "flow-research": lambda a_: _flow(a_)}
+            "flow-research": lambda a_: _flow(a_),
+            "invest": lambda a_: __import__("invest").cmd_invest(a_, scan, sys.modules[__name__]),
+            "invest-research": lambda a_: __import__("invest_research").cmd_invest_research(
+                a_, scan, sys.modules[__name__])}

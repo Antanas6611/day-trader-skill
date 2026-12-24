@@ -470,6 +470,40 @@ the risk that the business keeps getting worse, a holding period of its own
 conditions that end the thesis (at least: a weekly close under the base low).
 trader-exit, trader-timemachine and trader-risk stay day-trade tools.
 
+## INVEST lists: VALUE, DIVIDEND, GROWTH, QUALITY (holds of about 2-5 months, long only)
+
+`python3 scan.py invest` lists every liquid stock (price >= $5, 20-session average >= 1,000,000 shares) in four
+categories, each with ONE order chosen by research. Nothing is a filter and there is no combined score: every
+stock with prices stays in `trader/invest.json`, a missing number is `n/a` and sorts last. Each category also has
+an "after a fall" view (>= 30 % below the 3-year high) with the stage columns (how far it fell, how much of the
+fall it has recovered, rise from the 52-week low, BOTTOM_REVERSAL match). Piotroski F-score is its own column.
+
+| Category | Members | Order (all) | Order (after a fall) |
+|---|---|---|---|
+| VALUE | all | FCF yield (FCF TTM / market value) | sales / market value (1 / P/S) |
+| DIVIDEND | paid a dividend in the last 365 days (Yahoo events) | FCF / dividends paid | the same |
+| GROWTH | revenue TTM above a year earlier | FCF margin | the same |
+| QUALITY | all | FCF margin | gross profit / assets |
+
+Data, point in time: SEC XBRL company facts (10-K/10-Q/20-F; a number counts only from its filing day), TTM
+from 12-month spans or FY + YTD - prior YTD, older than 15 months is `n/a`; Yahoo daily bars for prices,
+dividends and splits; SEC SIC codes for the industry. Never guessed, shown as `n/a` instead: market value of a
+20-F filer (its share count is often one class or ordinary shares, not the listed ADSs), a share count more
+than 120 days older than the newest balance sheet, weighted diluted shares not confirmed within 3x by an older
+reported count, a gross profit from a cost line under 5 % of revenue, and for SEC SIC 6000-6799 (banks,
+brokers, insurers, REITs) the FCF, sales, gross-profit, debt and current-ratio measures. Values that are
+usually a tagging problem (FCF margin over 100 %, FCF yield over 50 % ...) carry a warning sign, never a drop.
+
+`python3 scan.py invest-research` is the study behind the orders: monthly samples 2011-2026 of every listed
+stock with SEC facts (144,662), total return from the next open after 0.2 % costs at 20/40/60/105 sessions,
+Spearman IC per month with a Newey-West t, quintiles (mean, median, profit factor, MAE, MFE), years where the
+top quintile beat the bottom, contexts all / fallen / fallen and recovered < 25 % / BOTTOM_REVERSAL, train
+2011-2018 and test 2019-2026. Metric directions were set before the test. The order of each category is the
+metric with the largest TRAIN t-statistic whose top-minus-bottom quintile was positive in train; the test
+period only checked it. Results in `trader/invest-research.json`. Only stocks listed today are studied
+(survivorship bias: delisted and bankrupt companies are missing, so real losses were larger). Analyst
+forecasts and Forward P/E have no free point-in-time history and are not tested.
+
 ## The opening-range breakout scan (during the session)
 
 The opening range is the first `--or-minutes` (15) of the session: the 9:30,
