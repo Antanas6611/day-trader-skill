@@ -12,6 +12,7 @@ Refinements (names as in the output):
   res_break_vol_K       today's close above a resistance level (R5) that was above yesterday's close, with the
                         day's volume at least K x the 50-session average
   rs_spy_D              the stock / S&P 500 (SPY) ratio above its D-session average
+  above_low_le_X        the close at most X % above the base low (an early turn, not one that already ran)
   fundamentals          not testable here: Yahoo gives about 5 quarters, SEC point-in-time history needs a
                         User-Agent. The live scan shows "latest quarter vs a year earlier" instead.
 
@@ -33,7 +34,7 @@ import scan  # noqa: E402
 import bottom  # noqa: E402
 
 GRID = {"monthly_no_new_low": [2, 3, 6], "base_break": [(13, 25), (13, 35), (26, 35), (26, 50)],
-        "res_break_vol": [1.0, 1.5, 2.0], "rs_spy": [50, 130]}
+        "res_break_vol": [1.0, 1.5, 2.0], "rs_spy": [50, 130], "above_base_low_max_pct": [25, 50, 100]}
 HORIZONS = (5, 20, 60, 105)
 COSTS = (0.0, 0.2, 0.5)
 
@@ -147,6 +148,9 @@ def rules_for(prof):
         out["live+res_break_vol_%s" % k] = (lambda k: lambda f, x, i: live(f) and bool(x.res_break_vol(i, k)))(k)
     for d in GRID["rs_spy"]:
         out["live+rs_spy_%d" % d] = (lambda d: lambda f, x, i: live(f) and bool(x.rs_above(i, d)))(d)
+    for x_ in GRID["above_base_low_max_pct"]:
+        out["live+above_low_le_%d" % x_] = (lambda x_: lambda f, x, i: live(f) and (
+            f["close"] / f["base_low"] - 1) * 100 <= x_)(x_)
     return out
 
 

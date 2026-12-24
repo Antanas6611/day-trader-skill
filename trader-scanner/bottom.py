@@ -523,6 +523,7 @@ def row_from(sym, f, bars, prof):
             "target_touches": f["target_touches"], "support": f["support"],
             "invalidation_level": f["invalidation"], "to_invalidation_pct": pct(f["invalidation"]),
             "reward_risk": None if f["reward_risk"] is None else round(f["reward_risk"], 2),
+            "above_base_low_pct": round((close / f["base_low"] - 1) * 100, 2) if f["base_low"] else None,
             "volume": f["volume"], "dollar_volume": close * (f["volume"] or 0),
             "hold_sessions_max": prof["hold_sessions"]}
 
@@ -661,7 +662,7 @@ def deal_table(rows, plain=False):
 
 
 def table(rows, plain=False):
-    hdr = ["#", "Ticker", "Class", "Close", "Drawdown (with div.)", "Base low (weeks ago)", "Signs", "Targets",
+    hdr = ["#", "Ticker", "Class", "Close", "Drawdown (with div.)", "Base low (weeks ago; close above it)", "Signs", "Targets",
            "Invalidation", "R:R", "Pre-market", "Fundamentals"]
     body = []
     for r in rows:
@@ -675,7 +676,8 @@ def table(rows, plain=False):
         elif dc is None and "dividend_check" in r:
             dd += " (div. n/a)"
         body.append((r.get("rank") or "-", scan.ticker_link(r["symbol"]), r.get("security_class", "n/a"),
-                     scan.money(r["close"]), dd, "%s (%.1f)" % (scan._p(r["base_low"]), r["weeks_since_low"]),
+                     scan.money(r["close"]), dd, "%s (%.1f; close %+.0f%%)" % (
+                         scan._p(r["base_low"]), r["weeks_since_low"], r.get("above_base_low_pct") or 0),
                      "%d: %s" % (len(r["signals"]), ", ".join(SIGNAL_LABEL[s] for s in r["signals"])), tg,
                      "%s (%.1f%%)" % (scan._p(r["invalidation_level"]), r["to_invalidation_pct"]),
                      "n/a" if r["reward_risk"] is None else "%.2f" % r["reward_risk"], pm,
