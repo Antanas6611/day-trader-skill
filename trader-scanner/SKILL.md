@@ -23,7 +23,7 @@ description: >-
   candidates", "daily report",
   "build my watchlist", "what should I
   look at today", or at the start of a trading day before /trader-news.
-argument-hint: "[universe | daily | premarket | orb | swing | swing-history | bottom | bottom-history | bottom-research | report] [--at HH:MM]"
+argument-hint: "[universe | daily | premarket | orb | swing | swing-history | bottom | bottom-history | bottom-research | bottom-stage | report] [--at HH:MM]"
 ---
 
 # trader-scanner
@@ -51,6 +51,8 @@ python3 "${CLAUDE_SKILL_DIR}/scan.py" swing-history --limit 500      # walk-forw
 python3 "${CLAUDE_SKILL_DIR}/scan.py" bottom                         # BOTTOM_REVERSAL, holds up to 5 months -> trader/bottom.json
 python3 "${CLAUDE_SKILL_DIR}/scan.py" bottom --drawdown-pct 40 --stabilization-weeks 2
 python3 "${CLAUDE_SKILL_DIR}/scan.py" bottom-history                 # every grid variant, train vs test -> trader/bottom-history.json
+python3 "${CLAUDE_SKILL_DIR}/scan.py" bottom --valuation trader/valuation.csv   # + forward P/E, EPS 5y, target (optional)
+python3 "${CLAUDE_SKILL_DIR}/scan.py" bottom-stage                   # stage quintiles and old vs new R:R -> trader/bottom-stage.json
 python3 "${CLAUDE_SKILL_DIR}/scan.py" bottom-research                # refinements: trades, costs, MAE/MFE, regimes -> trader/bottom-research.json
 python3 "${CLAUDE_SKILL_DIR}/scan.py" report                         # swing + bottom top 10 -> trader/report.md
 ```
@@ -349,6 +351,21 @@ code; every number is a key of `BOTTOM_PROFILE` ("trial", override with
    `dividend_check.drawdown_total_return_pct` adds the dividends paid since
    the high back (Yahoo's adjusted-close formula) and the table shows it next
    to the price drawdown.
+   Stage, upside and risk (`stage`, shown in a second table, never a filter):
+   the long-term low (the lowest low since the cycle high) and the local low
+   (the latest confirmed weekly pivot low) with the rise from each; the share
+   of the fall already recovered; upside to the next weekly resistance, the
+   next monthly resistance (monthly pivots, `levels.monthly_pivot_months`,
+   default = `pivot_weeks`), the 52-week high, the cycle high and the analyst
+   target; risk to the nearest support and to the base low; R:R to the base
+   low (used in the order) and R:R to the nearest support (shown only).
+   Valuation (`valuation`): P/E TTM = close x Yahoo's share count / net income
+   TTM, P/FCF; from an optional `--valuation FILE` (CSV or JSON: symbol,
+   forward_pe, eps_next_5y_pct, target_price, pe, peg, source, as_of) the
+   forward P/E, EPS growth next 5 years, analyst target and PEG = forward P/E /
+   EPS growth next 5 years (Finviz's method; a PEG in the file is shown next
+   to it). Free sources do not give analyst numbers (Yahoo quoteSummary needs
+   a crumb, FMP a higher plan), so without the file they are n/a.
 6. Pre-market state (4:05-9:30 AM ET), as in swing; a pre-market price under
    the base low is listed apart as invalidated.
 7. Order, no weighted score: most reversal signs, then fewest known red flags
@@ -381,6 +398,14 @@ close through a resistance level with volume at least 1, 1.5 or 2 x the
 50-session average; the stock/SPY ratio above its 50- or 130-session
 average. "Fundamentals improving before the turn" is not testable: Yahoo
 keeps about 5 quarters and SEC point-in-time history needs the User-Agent.
+
+`bottom-stage` replays every live-rule signal and splits it into quintiles
+(edges from the train period only) of the recovered share of the fall, the
+rise from the long-term and the local low, and both R:R; per quintile:
+trades (one at a time per chart), mean and median net return, MAE, MFE,
+profit factor and how often the low went under the base low (a failed
+bottom). It also compares, week by week, the top 10 by the old R:R key with
+the top 10 by the R:R to the nearest support, train against test.
 
 `report` writes `trader/report.md`: the swing top 10 and the BOTTOM_REVERSAL
 top 10, every ticker a Finviz link, and a TOP 3 section per category. Claude

@@ -319,6 +319,7 @@ YF_TYPES = {
     "ocf": ["OperatingCashFlow"],
     "debt": ["TotalDebt"],
     "cash": ["CashAndCashEquivalents", "CashCashEquivalentsAndShortTermInvestments"],
+    "shares": ["OrdinarySharesNumber", "ShareIssued"],
 }
 FLOWS = ("revenue", "net_income", "fcf", "ocf")
 
@@ -455,6 +456,8 @@ def yahoo_fundamentals(raw, as_of):
             "debt_year_ago": debt_ago[1] if debt_ago else None, "debt_year_ago_date": debt_ago[0] if debt_ago else None,
             "cash": cash[1] if cash else None, "cash_date": cash[0] if cash else None,
             "net_cash": (cash[1] - debt[1]) if cash and debt and cash[0] == debt[0] else None,
+            "shares": m["shares"]["latest"][1] if m["shares"]["latest"] else None,
+            "shares_date": m["shares"]["latest"][0] if m["shares"]["latest"] else None,
             "period_end": max([x for x in (m["revenue"].get("ttm_period_end"), m["net_income"].get("ttm_period_end"),
                                            m["revenue"].get("fy_period_end")) if x], default=None),
             "latest_vs_year_ago_q": improving, "flags": flags, "missing": missing, "series": m}
@@ -463,13 +466,13 @@ def yahoo_fundamentals(raw, as_of):
 def fetch_yahoo_fundamentals(symbols, as_of, cache, pause=0.3, a=None):
     out = {}
     for k, sym in enumerate(symbols):
-        raw = cache.get("yfund", sym) if cache else None
+        raw = cache.get("yfund2", sym) if cache else None
         if raw is None:
             try:
                 txt = scan.yahoo_get(yf_path(sym))
                 raw = {"%s|%s" % key: v for key, v in parse_yf(txt).items()}
                 if cache:
-                    cache.put("yfund", sym, raw)
+                    cache.put("yfund2", sym, raw)
             except (scan.ScanError, ValueError, KeyError) as e:
                 out[sym] = {"status": "error", "source": SOURCE_YAHOO_FUND, "error": str(e)}
                 continue
@@ -479,4 +482,72 @@ def fetch_yahoo_fundamentals(symbols, as_of, cache, pause=0.3, a=None):
             "status": "no_data", "source": SOURCE_YAHOO_FUND}
         if a is not None and (k + 1) % 50 == 0:
             scan.progress(a, "  Yahoo fundamentals: %d of %d" % (k + 1, len(symbols)))
+    return out
+
+
+# ---------------------------------------------------------------- valuation (shown, never a filter)
+
+VALUATION_FIELDS = ("forward_pe", "eps_next_5y_pct", "target_price", "pe", "peg")
+
+
+def load_valuation(path):
+    """Optional file of analyst numbers the free sources do not give (Yahoo quoteSummary needs a crumb,
+    FMP needs a higher plan). CSV with a header, or JSON {SYM: {...}} / [{symbol: ...}]. Columns: symbol,
+    forward_pe, eps_next_5y_pct (percent, e.g. 30.11), target_price, pe, peg, source, as_of. Blank = n/a."""
+    import csv
+    if not path:
+        return {}
+    with open(path, encoding="utf-8") as fh:
+        text = fh.read()
+    rows = []
+    if text.lstrip().startswith(("{", "[")):
+        doc = json.loads(text)
+        rows = [dict(v, symbol=k) for k, v in doc.items()] if isinstance(doc, dict) else doc
+    else:
+        rows = list(csv.DictReader(text.splitlines()))
+    out = {}
+    for r in rows:
+        sym = (r.get("symbol") or r.get("ticker") or "").strip().upper()
+        if not sym:
+            continue
+        v = {"source": (r.get("source") or "").strip() or "valuation file", "as_of": (r.get("as_of") or "").strip()
+             or None}
+        for k in VALUATION_FIELDS:
+            x = r.get(k)
+            try:
+                v[k] = float(str(x).replace("%", "").replace(",", "")) if x not in (None, "", "-", "n/a") else None
+            except ValueError:
+                v[k] = None
+        out[sym] = v
+    return out
+
+
+def valuation(close, fund, file_row):
+    """Pure. -> the valuation numbers with where each came from. PEG = forward P/E / EPS growth next 5 years
+    (in percent), Finviz's method; a PEG in the file is shown next to it, never replaced."""
+    fund = fund if (fund or {}).get("status") == "ok" else {}
+    out = {}
+    sh, ni, fcf = fund.get("shares"), fund.get("net_income_ttm"), fund.get("fcf_ttm")
+    mcap = close * sh if sh else None
+    out["market_cap"] = mcap
+    out["market_cap_basis"] = ("close x %s shares (%s)" % (fund.get("source"), fund.get("shares_date"))) if sh else None
+    out["pe_ttm"] = mcap / ni if mcap and ni and ni > 0 else None
+    out["pe_ttm_note"] = ("market cap / net income %s" % (fund.get("net_income_basis") or "")) if out["pe_ttm"] else (
+        "n/a (net loss)" if ni is not None and ni <= 0 else "n/a")
+    out["p_fcf"] = mcap / fcf if mcap and fcf and fcf > 0 else None
+    f = file_row or {}
+    out["source"] = f.get("source")
+    out["as_of"] = f.get("as_of")
+    out["forward_pe"] = f.get("forward_pe")
+    out["eps_next_5y_pct"] = f.get("eps_next_5y_pct")
+    out["peg"] = (f["forward_pe"] / f["eps_next_5y_pct"]
+                  if f.get("forward_pe") and f.get("eps_next_5y_pct") and f["eps_next_5y_pct"] > 0 else None)
+    out["peg_file"] = f.get("peg")
+    pe_for_growth = f.get("pe") or out["pe_ttm"]
+    out["implied_eps_growth_next_y_pct"] = ((pe_for_growth / f["forward_pe"] - 1) * 100
+                                            if pe_for_growth and f.get("forward_pe") else None)
+    out["implied_growth_pe_basis"] = ("file P/E" if f.get("pe") else "TTM P/E above") if out[
+        "implied_eps_growth_next_y_pct"] is not None else None
+    out["target_price"] = f.get("target_price")
+    out["upside_target_pct"] = (f["target_price"] / close - 1) * 100 if f.get("target_price") else None
     return out

@@ -331,6 +331,86 @@ class Chart(object):
                 "invalidation": inval, "reward_risk": rr, "volume": b["v"]}
 
 
+def monthly_ohlc(bars):
+    """Daily bars -> monthly bars with highs and lows (the last one to date)."""
+    out = []
+    for i, b in enumerate(bars):
+        k = (b["date"].year, b["date"].month)
+        if out and out[-1]["key"] == k:
+            x = out[-1]
+            x["h"], x["l"], x["c"], x["last"] = max(x["h"], b["h"]), min(x["l"], b["l"]), b["c"], i
+        else:
+            out.append({"key": k, "date": b["date"], "h": b["h"], "l": b["l"], "c": b["c"], "first": i, "last": i})
+    return out
+
+
+def _stage_init(ch):
+    if hasattr(ch, "mo"):
+        return
+    ch.mo = monthly_ohlc(ch.bars)
+    n = int(ch.prof["levels"].get("monthly_pivot_months", ch.prof["levels"]["pivot_weeks"]))
+    ch.mpiv = pivots(ch.mo, n)
+    ch._mlv = {}
+    highs = [b["h"] for b in ch.bars]
+    ch.spmax = [highs]
+    j = 1
+    while (1 << j) <= ch.n:
+        prev, half = ch.spmax[-1], 1 << (j - 1)
+        ch.spmax.append([max(prev[t], prev[t + half]) for t in range(ch.n - (1 << j) + 1)])
+        j += 1
+
+
+def range_max(ch, a, b):
+    _stage_init(ch)
+    if a > b:
+        return None
+    k = (b - a + 1).bit_length() - 1
+    return max(ch.spmax[k][a], ch.spmax[k][b - (1 << k) + 1])
+
+
+def monthly_levels(ch, i):
+    """Monthly pivot clusters known at session i: a pivot month m is known once month m + n is complete."""
+    _stage_init(ch)
+    m = ch.month_of[i]
+    if m not in ch._mlv:
+        n = int(ch.prof["levels"].get("monthly_pivot_months", ch.prof["levels"]["pivot_weeks"]))
+        ch._mlv[m] = cluster([p[2] for p in ch.mpiv if p[0] + n < m], float(ch.prof["levels"]["cluster_pct"]))
+    return ch._mlv[m]
+
+
+def stage(ch, i, f):
+    """Where the turn is, what is left above and what is at risk below, at session i (bars 0..i only).
+    Descriptive: never used to drop a chart. None where the bars do not give it."""
+    _stage_init(ch)
+    c = f["close"]
+    hi, hi_i = ch.max_high[i]
+    lt = ch.range_min(hi_i, i)                    # long-term bottom: the lowest low since the cycle high
+    lows = ch._lows(i)
+    local = lows[-1][2] if lows else None         # local bottom: the latest confirmed weekly pivot low
+    local_week = lows[-1][0] if lows else None
+    pct = lambda x: None if not x else (c / x - 1) * 100
+    up = lambda x: None if x is None else (x / c - 1) * 100
+    mlv = monthly_levels(ch, i)
+    m_above = [x["level"] for x in mlv if x["level"] > c]
+    m_below = [x["level"] for x in mlv if x["level"] < c]
+    hi52 = range_max(ch, max(0, i - 251), i)
+    sup = f["support"]
+    t1 = f["targets"][0] if f["targets"] else None
+    rr_new = (t1 - c) / (c - sup) if t1 is not None and sup is not None and c > sup else None
+    return {"longterm_low": lt, "local_low": local, "local_low_week": local_week,
+            "rise_from_longterm_pct": pct(lt), "rise_from_local_pct": pct(local),
+            "rise_from_base_pct": pct(f["base_low"]),
+            "recovered_pct": (c - lt) / (hi - lt) * 100 if hi > lt else None,
+            "base_is_longterm": bool(lt is not None and f["base_low"] <= lt * 1.000001),
+            "upside_weekly_pct": up(t1), "monthly_resistance": m_above[0] if m_above else None,
+            "upside_monthly_pct": up(m_above[0]) if m_above else None,
+            "monthly_support": m_below[-1] if m_below else None,
+            "high_52w": hi52, "upside_52w_high_pct": up(hi52) if hi52 and hi52 > c else 0.0,
+            "upside_cycle_high_pct": up(hi),
+            "risk_support_pct": up(sup), "risk_base_pct": up(f["invalidation"]),
+            "rr_old": f["reward_risk"], "rr_new": rr_new}
+
+
 def matches(f, prof, drawdown_pct=None, weeks=None):
     """R1-R3 on a features dict."""
     if f is None or f["drawdown_pct"] is None:
@@ -528,6 +608,22 @@ def row_from(sym, f, bars, prof):
             "hold_sessions_max": prof["hold_sessions"]}
 
 
+def _r(x, n=2):
+    return None if x is None else round(x, n)
+
+
+def add_stage(row, ch, f, bars):
+    st = stage(ch, f["i"], f)
+    hi_i = ch.max_high[f["i"]][1]
+    lt_i = min(range(hi_i, f["i"] + 1), key=lambda k: (bars[k]["l"], -k))
+    row["stage"] = {k: (_r(v) if isinstance(v, float) else v) for k, v in st.items() if k != "local_low_week"}
+    row["stage"]["longterm_low_date"] = bars[lt_i]["date"].isoformat()
+    row["stage"]["local_low_date"] = ch.weeks[st["local_low_week"]]["date"].isoformat() \
+        if st["local_low_week"] is not None else None
+    row["stage"]["reward_risk_to_support"] = _r(st["rr_new"])
+    return row
+
+
 def rank(rows):
     def key(r):
         fu = r.get("fundamentals") or {}
@@ -611,7 +707,9 @@ def _enrich(rows, ddata, now, last, a, prof):
     bd.scan = scan
     offline = bool(a.offline)
     cache = None if (a.no_cache or offline) else bd.DayCache(a.cache_dir, last.isoformat())
-    need_yf = [r["symbol"] for r in rows if (r.get("fundamentals") or {}).get("status") != "ok"]
+    vfile = bd.load_valuation(getattr(a, "valuation", None))
+    need_yf = [r["symbol"] for r in rows if (r.get("fundamentals") or {}).get("status") != "ok"
+               or (r.get("fundamentals") or {}).get("shares") is None]
     yf = {} if offline else bd.fetch_yahoo_fundamentals(need_yf, last, cache, a.pause, a)
     for k, r in enumerate(rows):
         sym = r["symbol"]
@@ -642,6 +740,13 @@ def _enrich(rows, ddata, now, last, a, prof):
         if (r.get("fundamentals") or {}).get("status") != "ok" and sym in yf:
             sec = r.get("fundamentals") or {}
             r["fundamentals"] = dict(yf[sym], sec_status=sec.get("status"))
+        elif sym in yf and yf[sym].get("shares") and (r.get("fundamentals") or {}).get("shares") is None:
+            r["fundamentals"]["shares"] = yf[sym]["shares"]          # SEC numbers, Yahoo's share count
+            r["fundamentals"]["shares_date"] = yf[sym].get("shares_date")
+        r["valuation"] = {k_: (_r(v) if isinstance(v, float) else v) for k_, v in bd.valuation(
+            r["close"], r.get("fundamentals"), vfile.get(sym.upper())).items()}
+        if r["valuation"]["upside_target_pct"] is not None:
+            r["stage"]["upside_target_pct"] = r["valuation"]["upside_target_pct"]
         if a is not None and (k + 1) % 50 == 0:
             scan.progress(a, "  class, deals, dividends: %d of %d" % (k + 1, len(rows)))
 
@@ -682,6 +787,40 @@ def table(rows, plain=False):
                      "%s (%.1f%%)" % (scan._p(r["invalidation_level"]), r["to_invalidation_pct"]),
                      "n/a" if r["reward_risk"] is None else "%.2f" % r["reward_risk"], pm,
                      fund_cell(r.get("fundamentals"))))
+    if plain:
+        return ["  " + "  ".join(str(c) for c in b) for b in body]
+    return scan.md_table(hdr, body)
+
+
+def _pcs(x, plus=True):
+    return "n/a" if x is None else (("%+.1f%%" if plus else "%.1f%%") % x)
+
+
+def stage_table(rows, plain=False):
+    """Stage, what is left, risk and valuation for the same rows (shown, never a filter)."""
+    hdr = ["#", "Ticker", "Long-term low (rise)", "Local low (rise)", "Recovered of the fall",
+           "Upside: weekly R / monthly R / 52w high / cycle high / target", "Risk: support / base low",
+           "R:R old / to support", "P/E TTM / P/FCF", "Fwd P/E / EPS 5y / PEG"]
+    body = []
+    for r in rows:
+        s = r.get("stage") or {}
+        v = r.get("valuation") or {}
+        lt = "%s %s (%s)" % (scan._p(s["longterm_low"]), s.get("longterm_low_date") or "",
+                             _pcs(s.get("rise_from_longterm_pct"))) if s.get("longterm_low") else "n/a"
+        lo = "%s %s (%s)" % (scan._p(s["local_low"]), s.get("local_low_date") or "",
+                             _pcs(s.get("rise_from_local_pct"))) if s.get("local_low") else "n/a"
+        upc = " / ".join(_pcs(s.get(k)) for k in ("upside_weekly_pct", "upside_monthly_pct", "upside_52w_high_pct",
+                                                    "upside_cycle_high_pct", "upside_target_pct"))
+        rk = "%s / %s" % (_pcs(s.get("risk_support_pct")), _pcs(s.get("risk_base_pct")))
+        rr = "%s / %s" % ("n/a" if s.get("rr_old") is None else "%.2f" % s["rr_old"],
+                          "n/a" if s.get("rr_new") is None else "%.2f" % s["rr_new"])
+        pe = "%s / %s" % ("n/a" if v.get("pe_ttm") is None else "%.1f" % v["pe_ttm"],
+                          "n/a" if v.get("p_fcf") is None else "%.1f" % v["p_fcf"])
+        fw = "%s / %s / %s" % ("n/a" if v.get("forward_pe") is None else "%.2f" % v["forward_pe"],
+                               "n/a" if v.get("eps_next_5y_pct") is None else "%.2f%%" % v["eps_next_5y_pct"],
+                               "n/a" if v.get("peg") is None else "%.2f" % v["peg"])
+        body.append((r.get("rank") or "-", scan.ticker_link(r["symbol"]), lt, lo,
+                     _pcs(s.get("recovered_pct"), False), upc, rk, rr, pe, fw))
     if plain:
         return ["  " + "  ".join(str(c) for c in b) for b in body]
     return scan.md_table(hdr, body)
@@ -741,13 +880,14 @@ def cmd_bottom(a):
         if not bars or bars[-1]["date"] != last:
             reasons["old_close"] = reasons.get("old_close", 0) + 1
             continue
-        f = Chart(bars, prof).features(len(bars) - 1)
+        ch = Chart(bars, prof)
+        f = ch.features(len(bars) - 1)
         if f is None:
             reasons["short_history"] = reasons.get("short_history", 0) + 1
             continue
         if not matches(f, prof):
             continue
-        rows.append(row_from(sym, f, bars, prof))
+        rows.append(add_stage(row_from(sym, f, bars, prof), ch, f, bars))
     # fundamentals for every match (shown, never a filter)
     ua = _facts().user_agent(a.user_agent, a.config)   # the CLI, SEC_USER_AGENT or sec_user_agent; never made up
     fund = fetch_fundamentals([r["symbol"] for r in rows], last, ua, a.cache_dir, a, offline=a.sec_offline) \
@@ -829,6 +969,8 @@ def cmd_bottom(a):
     if hits:
         print("%d chart%s matched BOTTOM_REVERSAL:" % (len(hits), "" if len(hits) == 1 else "s"))
         print("\n".join(table(hits[:a.show], a.plain)))
+        print("Stage, upside, risk and valuation (shown, never a filter; the order above is unchanged):")
+        print("\n".join(stage_table(hits[:a.show], a.plain)))
         if len(hits) > a.show:
             print("  ... and %d more in %s (--show N for more)." % (len(hits) - a.show, a.out))
     else:
@@ -1041,6 +1183,8 @@ def cmd_report(a):
             lines += scan.md_table(["#", "Ticker", "Close", "Trigger", "Invalidation", "Pre-market", "Setups"], body)
         else:
             lines += table(hits)
+            lines += ["", "Stage, upside, risk and valuation (shown, never a filter):", ""]
+            lines += stage_table(hits)
             if doc.get("deals"):
                 lines += ["", "Pending deals, listed apart (the deal price caps the upside):", ""]
                 lines += deal_table(doc["deals"])
@@ -1071,6 +1215,8 @@ def add_parsers(sub, common, swing_common):
     p.add_argument("--config", default="trader/config.json")
     p.add_argument("--at", help="cut the pre-market clock at this New York time, HH:MM")
     p.add_argument("--extra-offline", metavar="DIR", help="SYM.json profiles (class, headlines, events) for replays")
+    p.add_argument("--valuation", metavar="FILE", help="optional CSV/JSON: symbol, forward_pe, eps_next_5y_pct, "
+                                                       "target_price, pe, peg, source, as_of (shown, never a filter)")
     p = sub.add_parser("bottom-research", help="BOTTOM_REVERSAL refinements: trade-level walk-forward with costs, "
                                                "MAE/MFE, market regimes, train vs test")
     common(p, 5.0, 1000000)
@@ -1078,6 +1224,13 @@ def add_parsers(sub, common, swing_common):
     p.set_defaults(out="trader/bottom-research.json", range="10y")
     p.add_argument("--horizons", default="5,20,60,105")
     p.add_argument("--split", default=DEFAULT_SPLIT)
+    p = sub.add_parser("bottom-stage", help="BOTTOM_REVERSAL: how far into the turn (quintiles) and old vs new "
+                                            "R:R ranking, train vs test")
+    common(p, 5.0, 1000000)
+    swing_common(p)
+    p.set_defaults(out="trader/bottom-stage.json", range="10y")
+    p.add_argument("--split", default=DEFAULT_SPLIT)
+    p.add_argument("--top", type=int, default=10)
     p = sub.add_parser("bottom-history", help="BOTTOM_REVERSAL walk-forward: every grid variant, train vs test")
     common(p, 5.0, 1000000)
     swing_common(p)
@@ -1094,4 +1247,4 @@ def add_parsers(sub, common, swing_common):
     import bottom_research as br
     br.scan, br.bottom = scan, sys.modules[__name__]
     return {"bottom": cmd_bottom, "bottom-history": cmd_history, "report": cmd_report,
-            "bottom-research": br.cmd_research}
+            "bottom-research": br.cmd_research, "bottom-stage": br.cmd_stage}

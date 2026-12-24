@@ -324,3 +324,170 @@ def cmd_research(a):
     if not a.no_write:
         print("Wrote %s (every horizon, cost and year)." % a.out)
     return 0
+
+
+# ---------------------------------------------------------------- stage of the turn (C) and R:R ranking (D)
+
+STAGE_METRICS = ("recovered_pct", "rise_from_longterm_pct", "rise_from_local_pct", "rr_old", "rr_new")
+STAGE_HORIZONS = (20, 60, 105)
+
+
+def stage_records(charts, prof, horizons=STAGE_HORIZONS, min_price=5.0, min_volume=1000000):
+    """Every live-rule signal (bars up to the signal only) with its stage numbers and, per horizon, the trade
+    from the next open: return, MAE, MFE and whether the low went under the base low (a failed bottom)."""
+    hmax = max(horizons)
+    recs = []
+    for sym in sorted(charts):
+        bars = charts[sym]
+        if len(bars) <= hmax + 2:
+            continue
+        ch = bottom.Chart(bars, prof)
+        for i in range(len(bars) - hmax - 1):
+            b = bars[i]
+            if b["c"] < min_price or (b["v"] or 0) < min_volume:
+                continue
+            f = ch.features(i)
+            if not bottom.matches(f, prof):
+                continue
+            st = bottom.stage(ch, i, f)
+            entry = bars[i + 1]["o"]
+            if not entry:
+                continue
+            out = {}
+            for h in horizons:
+                lo = ch.range_min(i + 1, i + h)
+                hi = bottom.range_max(ch, i + 1, i + h)
+                out[h] = (bars[i + h]["c"] / entry - 1, lo / entry - 1, hi / entry - 1, lo < f["invalidation"])
+            recs.append({"sym": sym, "i": i, "date": b["date"], "signals": len(f["signals"]),
+                         "dv": b["c"] * (b["v"] or 0), "out": out,
+                         **{k: st[k] for k in STAGE_METRICS}})
+    return recs
+
+
+def _one_at_a_time(recs, h):
+    """Per chart, a signal only after the previous trade of horizon h is closed (no overlapping trades)."""
+    out, busy = [], {}
+    for r in recs:                                   # recs are in chart, then session order
+        if busy.get(r["sym"], -1) >= r["i"]:
+            continue
+        out.append(r)
+        busy[r["sym"]] = r["i"] + h
+    return out
+
+
+def _stats(sel, h, cost):
+    if not sel:
+        return None
+    s = stats([r["out"][h][0] for r in sel], [r["out"][h][1] for r in sel], [r["out"][h][2] for r in sel], cost)
+    s["failed_bottom_pct"] = round(100.0 * sum(1 for r in sel if r["out"][h][3]) / len(sel), 1)
+    return s
+
+
+def quintiles(recs, split, horizons=STAGE_HORIZONS, cost=0.2):
+    """Quintile edges from TRAIN signals only (no look-ahead in the bins), applied to train and test."""
+    res = {}
+    for m in STAGE_METRICS:
+        res[m] = {}
+        for h in horizons:
+            trades = [r for r in _one_at_a_time(recs, h) if r[m] is not None]
+            train = sorted(r[m] for r in trades if r["date"] < split)
+            if len(train) < 50:
+                continue
+            edges = [train[int(len(train) * q / 5)] for q in (1, 2, 3, 4)]
+            q_of = lambda x: sum(1 for e in edges if x >= e)
+            for period in ("train", "test"):
+                sel = [r for r in trades if (r["date"] < split) == (period == "train")]
+                res[m]["%s|%d" % (period, h)] = {"edges": [round(e, 2) for e in edges], "quintiles": [
+                    _stats([r for r in sel if q_of(r[m]) == q], h, cost) for q in range(5)],
+                    "all": _stats(sel, h, cost)}
+    return res
+
+
+def ranking(recs, split, top=10, horizons=STAGE_HORIZONS, cost=0.2):
+    """D: on the first session of every week, the top N live-rule matches by the old key (signs, then R:R to the
+    base low) against the new key (signs, then R:R to the nearest support), and every match that day.
+    Picks of different weeks may overlap in time (a weekly list, as the scan is read)."""
+    by_day = {}
+    for r in recs:
+        by_day.setdefault(r["date"], []).append(r)
+    days, seen = [], set()
+    for d in sorted(by_day):
+        wk = d.isocalendar()[:2]
+        if wk not in seen:
+            seen.add(wk)
+            days.append(d)
+    inf = float("inf")
+    keys = {"old": lambda r: (-r["signals"], -(r["rr_old"] if r["rr_old"] is not None else -inf), -r["dv"], r["sym"]),
+            "new": lambda r: (-r["signals"], -(r["rr_new"] if r["rr_new"] is not None else -inf), -r["dv"], r["sym"])}
+    res = {}
+    for period in ("train", "test"):
+        ds = [d for d in days if (d < split) == (period == "train")]
+        picks = {"old": [], "new": [], "all": []}
+        overlap = []
+        for d in ds:
+            day = by_day[d]
+            a = sorted(day, key=keys["old"])[:top]
+            b = sorted(day, key=keys["new"])[:top]
+            picks["old"] += a
+            picks["new"] += b
+            picks["all"] += day
+            overlap.append(len({x["sym"] for x in a} & {x["sym"] for x in b}) / float(max(1, min(top, len(day)))))
+        for h in horizons:
+            res["%s|%d" % (period, h)] = {k: _stats(v, h, cost) for k, v in picks.items()}
+        res["%s|weeks" % period] = len(ds)
+        res["%s|overlap_pct" % period] = round(100 * st.mean(overlap), 1) if overlap else None
+    return res
+
+
+def cmd_stage(a):
+    t0 = time.time()
+    now = scan.parse_now(a.now)
+    prof = bottom.load_profile(a.profile)
+    last = scan.last_complete_session(now)
+    cache = None if a.no_cache else scan.Cache(a.cache_dir, last.isoformat())
+    if a.daily_offline:
+        data, _ = scan.load_offline(a.daily_offline)
+        symbols = sorted(data)
+    else:
+        symbols = scan.read_symbols(a)
+        data, _, _ = scan.fetch_daily_charts(symbols, a.range, a.pause, cache, a, label="v8 " + a.range)
+    charts = {}
+    for s in symbols:
+        if s in data and s != "SPY":
+            try:
+                charts[s] = scan.daily_bars(data[s], now)
+            except scan.ScanError:
+                pass
+    split = _dt.date.fromisoformat(a.split)
+    recs = stage_records(charts, prof, STAGE_HORIZONS, a.min_price, a.min_volume)
+    q = quintiles(recs, split)
+    rk = ranking(recs, split, a.top)
+    doc = {"created_by": "trader-scanner", "mode": "bottom-stage", "category": "BOTTOM_REVERSAL",
+           "last_session": last.isoformat(), "charts": len(charts), "signals": len(recs), "split": a.split,
+           "cost_round_trip_pct": 0.2, "top": a.top,
+           "quintile_rule": "edges from train signals only; one trade at a time per chart; entry next open",
+           "survivorship": "today's listed stocks only", "quintiles": q, "ranking": rk}
+    if not a.no_write:
+        scan.write_json(a.out, json.loads(json.dumps(doc, default=str)))
+    if a.json:
+        print(json.dumps(doc, indent=2, default=str))
+        return 0
+    print("BOTTOM_REVERSAL stage test: %d charts, %s live-rule signals, train before %s, 0.2 %% round trip, "
+          "entry next open." % (len(charts), "{:,}".format(len(recs)), a.split))
+    cell = lambda s: "-" if not s else "n %5d mean %6.2f%% med %6.2f%% MAE %6.1f%% MFE %5.1f%% PF %4.2f fail %4.1f%%" % (
+        s["n"], s["mean_pct"], s["median_pct"], s["mae_mean_pct"], s["mfe_mean_pct"], s["profit_factor"] or 0,
+        s["failed_bottom_pct"])
+    for m in STAGE_METRICS:
+        for key, v in sorted(q[m].items()):
+            print("\n%s %s (quintile edges from train: %s)" % (m, key, v["edges"]))
+            for k, s in enumerate(v["quintiles"], 1):
+                print("  Q%d %s" % (k, cell(s)))
+    for key in sorted(k for k in rk if "|" in k and k.split("|")[1].isdigit()):
+        print("\nRanking %s, top %d a week (old = R:R to base low, new = R:R to nearest support):" % (key, a.top))
+        for k in ("old", "new", "all"):
+            print("  %-4s %s" % (k, cell(rk[key][k])))
+    print("\nOverlap of the two top lists: train %s%%, test %s%%. Survivorship: today's listed stocks only. (%.0f s)"
+          % (rk["train|overlap_pct"], rk["test|overlap_pct"], time.time() - t0))
+    if not a.no_write:
+        print("Wrote %s." % a.out)
+    return 0

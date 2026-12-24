@@ -209,6 +209,69 @@ class Research(unittest.TestCase):
         self.assertLessEqual(len(days), n_bars // 20 + 1)
 
 
+class Stage(unittest.TestCase):
+    def test_no_future_bar_changes_the_stage(self):
+        prof = bottom.load_profile(None)
+        bars = fall_then_turn()
+        full = bottom.Chart(bars, prof)
+        cut = bottom.Chart(bars[:600], prof)
+        for i in (450, 520, 599):
+            fa, fb = full.features(i), cut.features(i)
+            self.assertEqual(bottom.stage(full, i, fa), bottom.stage(cut, i, fb), i)
+
+    def test_numbers(self):
+        prof = bottom.load_profile(None)
+        bars = fall_then_turn()
+        ch = bottom.Chart(bars, prof)
+        i = len(bars) - 1
+        f = ch.features(i)
+        s = bottom.stage(ch, i, f)
+        hi = f["high_lookback"]
+        lt = s["longterm_low"]
+        self.assertAlmostEqual(s["recovered_pct"], (f["close"] - lt) / (hi - lt) * 100)
+        self.assertAlmostEqual(s["upside_cycle_high_pct"], (hi / f["close"] - 1) * 100)
+        self.assertLessEqual(lt, f["base_low"] + 1e-9)
+        if s["rr_new"] is not None:
+            self.assertGreater(f["close"], f["support"])
+
+    def test_monthly_bars(self):
+        bars = walk(60)
+        m = bottom.monthly_ohlc(bars)
+        self.assertEqual(sum(x["last"] - x["first"] + 1 for x in m), 60)
+        self.assertEqual(m[0]["h"], max(b["h"] for b in bars[m[0]["first"]:m[0]["last"] + 1]))
+
+
+class Valuation(unittest.TestCase):
+    def test_peg_is_forward_pe_over_5y_growth(self):
+        v = bd.valuation(34.30, None, {"forward_pe": 19.49, "eps_next_5y_pct": 30.11, "pe": 37.81, "peg": 0.65,
+                                       "target_price": 38.80, "source": "Finviz", "as_of": "2026-12-24"})
+        self.assertAlmostEqual(v["peg"], 19.49 / 30.11)        # 0.647, Finviz shows 0.65
+        self.assertEqual(v["peg_file"], 0.65)
+        self.assertAlmostEqual(v["implied_eps_growth_next_y_pct"], (37.81 / 19.49 - 1) * 100)
+        self.assertAlmostEqual(v["upside_target_pct"], (38.80 / 34.30 - 1) * 100)
+        self.assertIsNone(v["pe_ttm"])                         # no fundamentals: n/a, never made up
+
+    def test_pe_from_shares_and_net_income(self):
+        fu = {"status": "ok", "source": "Yahoo", "shares": 100.0, "shares_date": "2026-09-30",
+              "net_income_ttm": 50.0, "fcf_ttm": -1.0, "net_income_basis": "TTM to 2026-09-30"}
+        v = bd.valuation(10.0, fu, None)
+        self.assertEqual(v["pe_ttm"], 20.0)
+        self.assertIsNone(v["p_fcf"])                          # negative FCF: n/a
+        self.assertIsNone(v["peg"])
+        v = bd.valuation(10.0, dict(fu, net_income_ttm=-5.0), None)
+        self.assertIsNone(v["pe_ttm"])
+        self.assertEqual(v["pe_ttm_note"], "n/a (net loss)")
+
+    def test_load_csv_blank_is_none(self):
+        tmp = tempfile.mkdtemp()
+        f = os.path.join(tmp, "v.csv")
+        with open(f, "w") as fh:
+            fh.write("symbol,forward_pe,eps_next_5y_pct,target_price,source\ntost,19.49,30.11%,,Finviz\n")
+        v = bd.load_valuation(f)["TOST"]
+        self.assertEqual((v["forward_pe"], v["eps_next_5y_pct"], v["target_price"], v["source"]),
+                         (19.49, 30.11, None, "Finviz"))
+
+
 class CliExtra(unittest.TestCase):
     def test_offline_profiles_mark_deals_and_classes(self):
         from test_bottom import run, BOTTOM_V8
@@ -235,6 +298,10 @@ class CliExtra(unittest.TestCase):
         self.assertEqual(iag["security_class"], "common")
         self.assertIn("PENDING DEAL", text)
         self.assertIn("[CHWY](https://finviz.com/quote.ashx?t=CHWY)", text)
+        self.assertIn("Stage, upside, risk and valuation", text)
+        self.assertEqual(len(doc["hits"]) + len(doc["deals"]) + len(doc["invalidated"]), doc["matched"])
+        self.assertIn("recovered_pct", iag["stage"])
+        self.assertIn("valuation", iag)
 
 
 if __name__ == "__main__":
