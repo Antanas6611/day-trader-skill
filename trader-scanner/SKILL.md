@@ -47,7 +47,7 @@ python3 "${CLAUDE_SKILL_DIR}/scan.py" swing-history --limit 500      # walk-forw
 Flags: `--min-price 5` and `--min-volume` (daily 1,000,000, orb 0),
 `--or-minutes 15`, `--max-confirm 200` (orb stage 2),
 `--now "2026-10-19 10:15"` (New York time) to pin the clock, `--offline PATH`
-to read saved Yahoo files, `--no-write`, `--show N`, `--json`. Exit code 0
+to read saved Yahoo files, `--no-write`, `--show N`, `--json`, `--plain`. Exit code 0
 when the scan found something, 1 when it found nothing or could not run (the
 reason is one plain line).
 
@@ -350,9 +350,12 @@ Monday Oct 19 2026, scan at 10:15 AM over the reel's 234-ticker wall
 python3 scan.py orb --offline wall5m-2026-10-19.json.gz --now "2026-10-19 10:15" --min-price 0
 Fetched 233 of 234 charts (1 failed or had no data); 231 usable; 95 candidates, 95 confirmed with real highs and lows.
 42 of 231 charts closed above their opening-range high by 10:15 AM:
-   9:50 AM  AMC         $2.97  range 2.90 to 2.96  +0.50% over
-  ...
-  10:15 AM  TSLA      $364.18  range 354.47 to 362.18  +0.55% over
+
+| Time | Ticker | Close | Range low | Range high | Over |
+| --- | --- | --- | --- | --- | --- |
+| 9:50 AM | [AMC](https://finviz.com/quote.ashx?t=AMC) | $2.97 | 2.90 | 2.96 | +0.50% |
+...
+| 10:15 AM | [TSLA](https://finviz.com/quote.ashx?t=TSLA) | $364.18 | 354.47 | 362.18 | +0.55% |
 ```
 
 The reel's wall had no price floor (AMC at $2.97 is one of the 42), hence
@@ -367,6 +370,20 @@ charts) tags BLK, CI, XOM and HD a 20-day breakout, CCL a bull flag, F, JPM
 and GE a reclaim of the 20-day average, and BAC, MS, RIVN and PLUG oversold,
 as the reel did. On closes it also tags KO (breakout), RCL (flag) and PNC (an
 oversold bounce).
+
+## Result tables: every ticker is a Finviz link
+
+Every mode (daily, premarket, orb, swing, and swing's invalidated list)
+prints its hits as a Markdown table in which the ticker itself is the link
+to its Finviz chart: `[TSLA](https://finviz.com/quote.ashx?t=TSLA)`. Finviz
+spells a class share with a hyphen, so BRK.B links to `?t=BRK-B` (`BRK.B`
+answers 404 there). `--plain` prints the old fixed-width lines; the JSON files
+are unchanged.
+
+When Claude shows scanner results in a table of its own (a shortlist, levels
+it worked out, a re-sorted list), the Ticker column follows the same rule:
+`[SYM](https://finviz.com/quote.ashx?t=SYM)`, a dot turned into a hyphen. No
+extra buttons, no map links: the ticker is the link.
 
 ## Rules
 

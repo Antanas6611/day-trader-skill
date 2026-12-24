@@ -1581,6 +1581,28 @@ def money(x):
     return "${:,.2f}".format(x)
 
 
+FINVIZ = "https://finviz.com/quote.ashx?t="
+
+
+def finviz_url(sym):
+    """The Finviz chart page for a ticker. Finviz spells a class share with a hyphen (BRK-B):
+    BRK.B answers 404 there (checked 2026-12-24)."""
+    return FINVIZ + sym.upper().replace(".", "-")
+
+
+def ticker_link(sym):
+    """A Markdown link: the ticker itself opens its Finviz chart."""
+    return "[%s](%s)" % (sym, finviz_url(sym))
+
+
+def md_table(header, rows):
+    """Markdown table lines. A | inside a cell is escaped."""
+    cell = lambda x: str(x).replace("|", "\\|")
+    out = ["", "| " + " | ".join(header) + " |", "|" + "|".join(" --- " for _ in header) + "|"]
+    out += ["| " + " | ".join(cell(c) for c in r) + " |" for r in rows]
+    return out + [""]  # blank lines around it: Markdown starts a table only after one
+
+
 # ---------------------------------------------------------------- commands
 
 def cmd_universe(a):
@@ -1669,9 +1691,14 @@ def cmd_daily(a):
         print("Most traded first (price x volume):")
     else:
         print("No setups.")
-    for h in hits[:a.show]:
-        print("  %-6s %10s  RSI %5.1f  %s" % (h["symbol"], money(h["price"]), h["rsi"],
-                                              ", ".join(LABEL[t] for t in h["setups"])))
+    if a.plain:
+        for h in hits[:a.show]:
+            print("  %-6s %10s  RSI %5.1f  %s" % (h["symbol"], money(h["price"]), h["rsi"],
+                                                  ", ".join(LABEL[t] for t in h["setups"])))
+    elif hits:
+        print("\n".join(md_table(["Ticker", "Close", "RSI", "Setups"], [
+            (ticker_link(h["symbol"]), money(h["price"]), "%.1f" % h["rsi"],
+             ", ".join(LABEL[t] for t in h["setups"])) for h in hits[:a.show]])))
     if len(hits) > a.show:
         print("  ... and %d more in the watchlist (--show N for more)." % (len(hits) - a.show))
     if not a.no_write:
@@ -1756,9 +1783,14 @@ def cmd_orb(a):
         print("%d of %s charts closed above their opening-range high by %s:"
               % (len(hits), ("the %s checked" % "{:,}".format(counts["confirmed"])) if counts["unconfirmed"]
                  else "{:,}".format(counts["scanned"]), clock_label(cutoff)))
-        for h in hits[:a.show]:
-            print("  %8s  %-6s %10s  range %s to %s  %+.2f%% over" % (
-                h["at"], h["symbol"], money(h["price"]), _p(h["or_low"]), _p(h["or_high"]), h["pct_over"]))
+        if a.plain:
+            for h in hits[:a.show]:
+                print("  %8s  %-6s %10s  range %s to %s  %+.2f%% over" % (
+                    h["at"], h["symbol"], money(h["price"]), _p(h["or_low"]), _p(h["or_high"]), h["pct_over"]))
+        else:
+            print("\n".join(md_table(["Time", "Ticker", "Close", "Range low", "Range high", "Over"], [
+                (h["at"], ticker_link(h["symbol"]), money(h["price"]), _p(h["or_low"]), _p(h["or_high"]),
+                 "%+.2f%%" % h["pct_over"]) for h in hits[:a.show]])))
         if len(hits) > a.show:
             print("  ... and %d more in the watchlist (--show N for more)." % (len(hits) - a.show))
     else:
@@ -1873,12 +1905,19 @@ def cmd_premarket(a):
     if top:
         print("%d of %s charts gapped up %s%%+; the %d strongest by the rule (gap, activity, liquidity, volume, "
               "hold, setups):" % (len(rows), "{:,}".format(counts["scanned"]), _n(a.min_gap), len(top)))
-        for r in top:
-            tags = ", ".join(LABEL[t] for t in r["setups"] if t in BULLISH) or (
-                "gap only" if r["setups_checked"] else "setups not checked")
-            print("  %2d. %-6s %10s  gap %+6.2f%%  PM vol %11s  activity %3d%%  %s  [%s]  score %.1f" % (
-                r["rank"], r["symbol"], money(r["pm_price"]), r["gap_pct"], _vol(r["pm_volume"]),
-                round(r["activity"] * 100), PM_STATUS[r["status"]], tags, r["score"]))
+        tags = lambda r: ", ".join(LABEL[t] for t in r["setups"] if t in BULLISH) or (
+            "gap only" if r["setups_checked"] else "setups not checked")
+        if a.plain:
+            for r in top:
+                print("  %2d. %-6s %10s  gap %+6.2f%%  PM vol %11s  activity %3d%%  %s  [%s]  score %.1f" % (
+                    r["rank"], r["symbol"], money(r["pm_price"]), r["gap_pct"], _vol(r["pm_volume"]),
+                    round(r["activity"] * 100), PM_STATUS[r["status"]], tags(r), r["score"]))
+        else:
+            print("\n".join(md_table(["#", "Ticker", "PM price", "Gap", "PM vol", "Activity", "Status", "Setups",
+                                       "Score"], [
+                (r["rank"], ticker_link(r["symbol"]), money(r["pm_price"]), "%+.2f%%" % r["gap_pct"],
+                 _vol(r["pm_volume"]), "%d%%" % round(r["activity"] * 100), PM_STATUS[r["status"]], tags(r),
+                 "%.1f" % r["score"]) for r in top])))
     else:
         print("No chart gapped up %s%%+ with a fresh pre-market print." % _n(a.min_gap))
     if not a.no_write:
@@ -2083,22 +2122,39 @@ def cmd_swing(a):
     print("Order: %s. Volume ratio is shown, never used to drop a chart." % SWING_RANK_RULE)
     if hits:
         print("%d chart%s matched a swing rule:" % (len(hits), "" if len(hits) == 1 else "s"))
-        for r in hits[:a.show]:
-            _print_swing(r)
+        _print_swing_rows(hits[:a.show], a.plain)
         if len(hits) > a.show:
             print("  ... and %d more in %s (--show N for more)." % (len(hits) - a.show, a.out))
     else:
         print("No chart matched a swing rule (outside the invalidated list).")
     if invalidated:
         print("INVALIDATED in the pre-market (price under the invalidation level), listed apart:")
-        for r in invalidated[:a.show]:
-            _print_swing(r)
+        _print_swing_rows(invalidated[:a.show], a.plain)
     if not a.no_write:
         print("Wrote %s (mode swing, %d hit%s, %d invalidated). trader/watchlist.json is not touched."
               % (a.out, len(hits), "" if len(hits) == 1 else "s", len(invalidated)))
     print(NOTE + " Next: pick one chart, /trader-news --tickers TICKER, then /trader-entry TICKER --setup level "
           "--level <trigger>.")
     return 0 if hits or invalidated else 1
+
+
+def _print_swing_rows(rows, plain=False):
+    if plain:
+        for r in rows:
+            _print_swing(r)
+        return
+    er = {"not_checked": "n/a", "unknown": "unknown", "none_in_window": "none in window"}
+    print("\n".join(md_table(["#", "Ticker", "Close", "Trigger", "Invalidation", "ATR", "Vol x", "RSI", "Pre-market",
+                               "Earnings", "Setups"], [
+        (r.get("rank") or "-", ticker_link(r["symbol"]), money(r["close"]),
+         "%s (%+.2f%%)" % (_p(r["trigger_level"]), r["to_trigger_pct"]),
+         "%s (%.2f%%)" % (_p(r["invalidation_level"]), r["to_invalidation_pct"]), "%.2f%%" % r["atr_pct"],
+         "%.2f" % r["volume_ratio"] if r["volume_ratio"] is not None else "n/a",
+         "%.1f" % r["rsi"] if r["rsi"] is not None else "n/a",
+         ("%s %+.2f%% %s" % (money(r["pm_price"]), r["gap_pct"], r["pm_status"])) if r["pm_price"] is not None
+         else r["pm_status"],
+         er.get(r["earnings"], "IN WINDOW %s" % r["earnings_date"]),
+         ", ".join(SWING_LABEL[t] for t in r["setups"])) for r in rows])))
 
 
 def _print_swing(r):
@@ -2215,6 +2271,8 @@ def main(argv=None):
         p.add_argument("--pause", type=float, default=PAUSE, help="seconds between requests (%.1f)" % PAUSE)
         p.add_argument("--show", type=int, default=50, help="hits to print (all are written)")
         p.add_argument("--quiet", action="store_true")
+        p.add_argument("--plain", action="store_true",
+                       help="the old fixed-width lines instead of a Markdown table with Finviz-linked tickers")
         p.add_argument("--json", action="store_true")
 
     p = sub.add_parser("daily", help="pre-market setups from daily closes")

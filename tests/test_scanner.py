@@ -515,7 +515,8 @@ class Cli(unittest.TestCase):
                              "--out", self.wl])
         self.assertEqual(code, 0)
         self.assertIn("42 of 231 charts closed above their opening-range high by 10:15 AM", text)
-        self.assertIn("10:15 AM  TSLA      $364.18  range 354.47 to 362.18  +0.55% over", text)
+        self.assertIn("| 10:15 AM | [TSLA](https://finviz.com/quote.ashx?t=TSLA) | $364.18 | 354.47 | 362.18 | +0.55% |",
+                      text)
         self.assertIn("not a list of stocks to buy", text)
         doc = self.read(self.wl)
         self.assertEqual({k: doc[k] for k in ("created_by", "created_at", "mode", "as_of", "universe", "scanned",
@@ -1173,3 +1174,45 @@ class SwingCli(unittest.TestCase):
         doc = json.load(open(hist))
         self.assertEqual(doc["horizons"], [2, 3, 5])
         self.assertEqual(doc["mode"], "swing-history")
+
+
+class FinvizLinks(unittest.TestCase):
+    LINK = "[%s](https://finviz.com/quote.ashx?t=%s)"
+
+    def test_url_and_class_shares(self):
+        self.assertEqual(scan.finviz_url("tsla"), "https://finviz.com/quote.ashx?t=TSLA")
+        self.assertEqual(scan.finviz_url("BRK.B"), "https://finviz.com/quote.ashx?t=BRK-B")   # BRK.B is a 404 there
+        self.assertEqual(scan.ticker_link("BRK.B"), "[BRK.B](https://finviz.com/quote.ashx?t=BRK-B)")
+        self.assertEqual(scan.md_table(["a", "b"], [["x|y", 1]]), ["", "| a | b |", "| --- | --- |", "| x\\|y | 1 |", ""])
+
+    def table_rows(self, out):
+        return [ln for ln in out.splitlines() if ln.startswith("|") and "](https://finviz.com/" in ln]
+
+    def test_every_mode_links_every_ticker(self):
+        modes = {
+            "daily": ["daily", "--offline", DAILY, "--now", "2026-10-19 09:00", "--min-price", "0", "--min-volume", "0"],
+            "orb": ["orb", "--offline", WALL, "--now", "2026-10-19 10:15", "--min-price", "0"],
+            "premarket": ["premarket", "--offline", PM_LIVE, "--daily-offline", PM_DAILY, "--now", "2026-11-05 04:52",
+                          "--min-gap", "0"],
+            "swing": ["swing", "--offline", PM_DAILY, "--daily-offline", SWING_V8, "--pm-offline", PM_LIVE, "--now",
+                      "2026-11-05 04:52", "--min-price", "0", "--min-volume", "0"],
+        }
+        for mode, argv in modes.items():
+            code, out, _ = run(argv + ["--no-write", "--show", "500"])
+            code_j, text_j, _ = run(argv + ["--no-write", "--json"])
+            doc = json.loads(text_j)
+            shown = doc["top"] if mode == "premarket" else [h["symbol"] for h in doc["hits"]]
+            rows = self.table_rows(out)
+            for sym in shown:
+                link = self.LINK % (sym, sym.replace(".", "-"))
+                self.assertTrue(any(r.startswith("| " + link) or (" | " + link + " |") in r for r in rows),
+                                "%s: %s not linked" % (mode, sym))
+            self.assertEqual(len(rows), len(shown), mode)
+            self.assertIn("\n\n|", out, mode)                                  # a blank line before the table
+            self.assertNotIn("finviz", text_j, mode)                            # the JSON for the other skills is unchanged
+
+    def test_plain_keeps_the_old_lines(self):
+        code, out, _ = run(["orb", "--offline", WALL, "--now", "2026-10-19 10:15", "--min-price", "0", "--no-write",
+                            "--plain"])
+        self.assertIn("10:15 AM  TSLA      $364.18  range 354.47 to 362.18  +0.55% over", out)
+        self.assertNotIn("finviz", out)
