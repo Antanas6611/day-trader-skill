@@ -357,8 +357,12 @@ code; every number is a key of `BOTTOM_PROFILE` ("trial", override with
    of the fall already recovered; upside to the next weekly resistance, the
    next monthly resistance (monthly pivots, `levels.monthly_pivot_months`,
    default = `pivot_weeks`), the 52-week high, the cycle high and the analyst
-   target; risk to the nearest support and to the base low; R:R to the base
-   low (used in the order) and R:R to the nearest support (shown only).
+   target; risk to the nearest support and to the base low, and in ATR(14);
+   R:R to the base low (shown) and R:R to the nearest support (used in the
+   order). A close sitting on its support (risk under half an ATR) gives a
+   very large R:R by construction and is labeled so; `ranking.rr_min_risk_atr`
+   can floor the risk at k x ATR (default 0: `bottom-stage` found no floor
+   better on the test period).
    Valuation (`valuation`): P/E TTM = close x Yahoo's share count / net income
    TTM, P/FCF; from an optional `--valuation FILE` (CSV or JSON: symbol,
    forward_pe, eps_next_5y_pct, target_price, pe, peg, source, as_of) the
@@ -369,8 +373,15 @@ code; every number is a key of `BOTTOM_PROFILE` ("trial", override with
 6. Pre-market state (4:05-9:30 AM ET), as in swing; a pre-market price under
    the base low is listed apart as invalidated.
 7. Order, no weighted score: most reversal signs, then fewest known red flags
-   (then fewest missing), then largest reward:risk to target 1, then dollars
-   traded. A bigger drawdown alone never ranks a chart higher.
+   (then fewest missing), then largest reward:risk to target 1 with the risk
+   to the nearest support, then dollars traded. A bigger drawdown alone never
+   ranks a chart higher.
+
+While a session runs, Yahoo's price and volume are today's so far. The rule,
+the levels and R4 use only the last COMPLETE daily bar (the volume floor is
+then checked on that v8 bar in stage 2, so a thin morning never empties the
+scan); the live price, its change from the last close and today's volume are
+shown apart (`session_now`, `complete: false`).
 
 `bottom-history` replays every variant of the grid (drawdown 15/20/30/40/50 %
 x stabilization 1/2/4/8 weeks) walk-forward on 10 years: for horizons 2, 3, 5,

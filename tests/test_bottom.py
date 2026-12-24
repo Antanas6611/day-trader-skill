@@ -329,6 +329,43 @@ class Cli(unittest.TestCase):
                                "--no-write", "--json", "--config", os.path.join(self.tmp, "none.json")])
         self.assertEqual(json.loads(text2)["hits"], doc["hits"])           # deterministic
 
+    def test_session_running_does_not_empty_the_scan(self):
+        """During the session Yahoo's volume is today's part-volume: R4 uses the last complete bar, and the live
+        price and volume are shown apart, never used for the rule."""
+        doc = json.loads(read(self.chart))
+        day = datetime.date.fromisoformat(self.now[:10])
+        live = int((scan.eastern_to_utc(datetime.datetime(day.year, day.month, day.day, 10, 5)) -
+                    datetime.datetime(1970, 1, 1)).total_seconds())
+        for sym in doc:
+            m = doc[sym]["chart"]["result"][0]["meta"]
+            m.update(regularMarketTime=live, regularMarketVolume=1200, regularMarketPrice=m["regularMarketPrice"] * 1.5)
+        spark = os.path.join(self.tmp, "live.json")
+        with open(spark, "w") as fh:
+            json.dump(doc, fh)
+        now = self.now[:10] + " 10:06"
+        code, text, _ = run(["bottom", "--offline", spark, "--daily-offline", self.chart, "--now", now, "--no-write",
+                             "--json", "--config", os.path.join(self.tmp, "none.json")])
+        self.assertEqual(code, 0, text)
+        got = json.loads(text)
+        self.assertEqual([h["symbol"] for h in got["hits"]], ["BOT"])
+        h = got["hits"][0]
+        self.assertEqual(h["session_now"]["volume"], 1200)
+        self.assertFalse(h["session_now"]["complete"])
+        self.assertAlmostEqual(h["session_now"]["pct_vs_last_close"], 50.0, places=1)
+        self.assertNotEqual(h["close"], h["session_now"]["price"])          # the rule's close is the complete bar
+        self.assertEqual(got["volume_from_bars"], 2)
+        code, base, _ = run(["bottom", "--offline", self.chart, "--daily-offline", self.chart, "--now", self.now,
+                             "--no-write", "--json", "--config", os.path.join(self.tmp, "none.json")])
+        b = json.loads(base)["hits"][0]
+        self.assertEqual((b["stage"], b["targets"]), (h["stage"], h["targets"]))
+        self.assertIsNone(b["session_now"])
+
+    def test_order_uses_rr_to_support_and_shows_both(self):
+        rows = [{"symbol": s, "signals": ["a"], "reward_risk": old, "dollar_volume": 1, "stage": {"rr_rank": new}}
+                for s, old, new in (("A", 5.0, 0.5), ("B", 0.1, 3.0), ("C", 1.0, None))]
+        hits, _ = bottom.rank(rows)
+        self.assertEqual([r["symbol"] for r in hits], ["B", "A", "C"])
+
     def test_report(self):
         b = os.path.join(self.tmp, "bottom.json")
         run(["bottom", "--offline", self.chart, "--daily-offline", self.chart, "--now", self.now, "--out", b,

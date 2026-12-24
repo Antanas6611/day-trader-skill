@@ -60,6 +60,8 @@ BOTTOM_PROFILE = {
     "premarket": {"extended_pct": 5.0, "weak_pct": 2.0},     # the swing trial values, for the state names only
     "grid": {"drawdown_pct": [15, 20, 30, 40, 50], "stabilization_weeks": [1, 2, 4, 8]},
     "hold_sessions": 105,
+    # the order's R:R to the nearest support: risk is at least this many ATR(14) (0 = the raw distance)
+    "ranking": {"rr_min_risk_atr": 0.0, "atr_sessions": 14},
 }
 SIGNALS = [("weekly_ma10", "weekly close above 10-week MA"),
            ("weekly_higher_low", "weekly higher low"),
@@ -69,7 +71,7 @@ SIGNAL_LABEL = dict(SIGNALS)
 FLAGS = [("revenue_down", "revenue TTM down"), ("net_loss", "net loss TTM"),
          ("fcf_negative", "free cash flow TTM negative"), ("debt_up", "debt up from a year earlier")]
 RANK_RULE = ("most reversal signs first, then the fewest known fundamental red flags (then the fewest missing), "
-             "then the largest reward:risk to the first target, then the most dollars traded, then the ticker")
+             "then the largest reward:risk to the first target with the risk to the nearest support (at least rr_min_risk_atr x ATR; the R:R to the base low is shown too), then the most dollars traded, then the ticker")
 HORIZONS = (2, 3, 5, 20, 40, 60, 105)
 DEFAULT_SPLIT = "2023-01-01"
 NOTE = ("A scan is a list of charts that match a rule, not a list of stocks to buy. Levels are rules, "
@@ -397,6 +399,18 @@ def stage(ch, i, f):
     sup = f["support"]
     t1 = f["targets"][0] if f["targets"] else None
     rr_new = (t1 - c) / (c - sup) if t1 is not None and sup is not None and c > sup else None
+    rk = ch.prof.get("ranking") or {}
+    n_atr = int(rk.get("atr_sessions", 14))
+    atr = None
+    if i >= n_atr:
+        trs = [max(ch.bars[k]["h"], ch.bars[k - 1]["c"]) - min(ch.bars[k]["l"], ch.bars[k - 1]["c"])
+               for k in range(i - n_atr + 1, i + 1)]
+        atr = sum(trs) / n_atr
+    floor_k = float(rk.get("rr_min_risk_atr", 0.0))
+    risk = (c - sup) if sup is not None and c > sup else None
+    if risk is not None and floor_k > 0 and atr:
+        risk = max(risk, floor_k * atr)
+    rr_rank = (t1 - c) / risk if t1 is not None and risk else None
     return {"longterm_low": lt, "local_low": local, "local_low_week": local_week,
             "rise_from_longterm_pct": pct(lt), "rise_from_local_pct": pct(local),
             "rise_from_base_pct": pct(f["base_low"]),
@@ -408,7 +422,10 @@ def stage(ch, i, f):
             "high_52w": hi52, "upside_52w_high_pct": up(hi52) if hi52 and hi52 > c else 0.0,
             "upside_cycle_high_pct": up(hi),
             "risk_support_pct": up(sup), "risk_base_pct": up(f["invalidation"]),
-            "rr_old": f["reward_risk"], "rr_new": rr_new}
+            "rr_old": f["reward_risk"], "rr_new": rr_new, "rr_rank": rr_rank,
+            "atr": atr, "atr_pct": atr / c * 100 if atr else None,
+            "risk_support_atr": (c - sup) / atr if atr and sup is not None and c > sup else None,
+            "reward": (t1 - c) if t1 is not None else None}
 
 
 def matches(f, prof, drawdown_pct=None, weeks=None):
@@ -621,6 +638,7 @@ def add_stage(row, ch, f, bars):
     row["stage"]["local_low_date"] = ch.weeks[st["local_low_week"]]["date"].isoformat() \
         if st["local_low_week"] is not None else None
     row["stage"]["reward_risk_to_support"] = _r(st["rr_new"])
+    row["stage"]["rr_rank"] = _r(st["rr_rank"], 4)
     return row
 
 
@@ -630,7 +648,9 @@ def rank(rows):
         ok = fu.get("status") == "ok"
         flags = len(fu.get("flags", [])) if ok else len(FLAGS)
         missing = len(fu.get("missing", [])) if ok else len(FLAGS)
-        rr = r["reward_risk"] if r["reward_risk"] is not None else -math.inf
+        st_ = r.get("stage") or {}
+        rr = st_.get("rr_rank")
+        rr = rr if rr is not None else -math.inf
         return (-len(r["signals"]), flags if ok else 0, missing, -rr, -r["dollar_volume"], r["symbol"])
     # with no fundamentals for anyone, the fundamentals keys are equal for all and drop out
     rows.sort(key=key)
@@ -774,6 +794,11 @@ def table(rows, plain=False):
         tg = ", ".join("%s (%+.1f%%)" % (scan._p(t), p) for t, p in zip(r["targets"], r["target_pct"])) or "n/a"
         pm = ("%s %+.2f%% %s" % (scan.money(r["pm_price"]), r["gap_pct"], r["pm_status"])
               if r.get("pm_price") is not None else r.get("pm_status", "not_checked"))
+        sn = r.get("session_now")
+        if sn:
+            pm = "session %s %+.2f%% vol %s (%s ET, not complete)" % (
+                scan.money(sn["price"]), sn.get("pct_vs_last_close") or 0,
+                "{:,}".format(int(sn["volume"])) if sn.get("volume") else "n/a", sn["time"][11:])
         dc = r.get("dividend_check")
         dd = "-%.1f%%" % r["drawdown_pct"]
         if dc and dc["dividend_effect_pts"] >= 0.05:
@@ -792,6 +817,19 @@ def table(rows, plain=False):
     return scan.md_table(hdr, body)
 
 
+def session_now(meta, now, last):
+    """Yahoo's live price and volume when they belong to a session after the last complete one (today's,
+    still running): shown apart, never used for the rule, the levels or R4. None otherwise."""
+    t, p = meta.get("regularMarketTime"), meta.get("regularMarketPrice")
+    if not t or p is None:
+        return None
+    when = scan.ts_to_eastern(t)
+    if when.date() <= last:
+        return None
+    return {"price": float(p), "volume": meta.get("regularMarketVolume"), "time": when.strftime("%Y-%m-%d %H:%M"),
+            "complete": False}
+
+
 def _pcs(x, plus=True):
     return "n/a" if x is None else (("%+.1f%%" if plus else "%.1f%%") % x)
 
@@ -800,7 +838,7 @@ def stage_table(rows, plain=False):
     """Stage, what is left, risk and valuation for the same rows (shown, never a filter)."""
     hdr = ["#", "Ticker", "Long-term low (rise)", "Local low (rise)", "Recovered of the fall",
            "Upside: weekly R / monthly R / 52w high / cycle high / target", "Risk: support / base low",
-           "R:R old / to support", "P/E TTM / P/FCF", "Fwd P/E / EPS 5y / PEG"]
+           "R:R old / to support (order)", "Risk to support in ATR", "P/E TTM / P/FCF", "Fwd P/E / EPS 5y / PEG"]
     body = []
     for r in rows:
         s = r.get("stage") or {}
@@ -814,13 +852,18 @@ def stage_table(rows, plain=False):
         rk = "%s / %s" % (_pcs(s.get("risk_support_pct")), _pcs(s.get("risk_base_pct")))
         rr = "%s / %s" % ("n/a" if s.get("rr_old") is None else "%.2f" % s["rr_old"],
                           "n/a" if s.get("rr_new") is None else "%.2f" % s["rr_new"])
+        if s.get("rr_rank") is not None and s.get("rr_new") is not None and abs(s["rr_rank"] - s["rr_new"]) > 0.005:
+            rr += " (%.2f)" % s["rr_rank"]
+        ra = "n/a" if s.get("risk_support_atr") is None else "%.2f" % s["risk_support_atr"]
+        if s.get("risk_support_atr") is not None and s["risk_support_atr"] < 0.5:
+            ra += " (close on support: R:R large by construction)"
         pe = "%s / %s" % ("n/a" if v.get("pe_ttm") is None else "%.1f" % v["pe_ttm"],
                           "n/a" if v.get("p_fcf") is None else "%.1f" % v["p_fcf"])
         fw = "%s / %s / %s" % ("n/a" if v.get("forward_pe") is None else "%.2f" % v["forward_pe"],
                                "n/a" if v.get("eps_next_5y_pct") is None else "%.2f%%" % v["eps_next_5y_pct"],
                                "n/a" if v.get("peg") is None else "%.2f" % v["peg"])
         body.append((r.get("rank") or "-", scan.ticker_link(r["symbol"]), lt, lo,
-                     _pcs(s.get("recovered_pct"), False), upc, rk, rr, pe, fw))
+                     _pcs(s.get("recovered_pct"), False), upc, rk, rr, ra, pe, fw))
     if plain:
         return ["  " + "  ".join(str(c) for c in b) for b in body]
     return scan.md_table(hdr, body)
@@ -842,7 +885,7 @@ def cmd_bottom(a):
         scan.progress(a, "Stage 1: daily closes for %s symbols (spark, cache %s)..."
                       % ("{:,}".format(len(symbols)), "on" if cache else "off"))
         data, failed = scan.fetch_spark(symbols, "1y", "1d", a.pause, a, cache=cache)
-    liquid, c1 = [], {"fetched": 0, "illiquid": 0, "old_close": 0}
+    liquid, c1 = [], {"fetched": 0, "illiquid": 0, "old_close": 0, "volume_from_bars": 0}
     for sym in symbols:
         s = data.get(sym)
         if not s:
@@ -850,14 +893,17 @@ def cmd_bottom(a):
         c1["fetched"] += 1
         meta = s.get("meta") or {}
         closes = scan.daily_closes(s, now)
-        price = meta.get("regularMarketPrice") or (closes[-1][1] if closes else None)
-        vol = meta.get("regularMarketVolume")
-        if price is None or price < a.min_price or (a.min_volume > 0 and (vol is None or vol < a.min_volume)):
-            c1["illiquid"] += 1
-            continue
         if not closes or closes[-1][0] != last:
             c1["old_close"] += 1
             continue
+        price = closes[-1][1]                         # R4 is the last COMPLETE session, never a live tick
+        live = session_now(meta, now, last)
+        vol = None if live else meta.get("regularMarketVolume")   # during a session it is today's part-volume
+        if price < a.min_price or (a.min_volume > 0 and vol is not None and vol < a.min_volume):
+            c1["illiquid"] += 1
+            continue
+        if a.min_volume > 0 and vol is None:
+            c1["volume_from_bars"] += 1                # checked on the completed v8 bar in stage 2
         liquid.append(sym)
     # stage 2: the v8 daily chart (10 years) of every liquid chart
     if a.daily_offline:
@@ -880,6 +926,10 @@ def cmd_bottom(a):
         if not bars or bars[-1]["date"] != last:
             reasons["old_close"] = reasons.get("old_close", 0) + 1
             continue
+        lb = bars[-1]
+        if lb["c"] < a.min_price or (a.min_volume > 0 and (lb["v"] or 0) < a.min_volume):
+            reasons["illiquid_last_bar"] = reasons.get("illiquid_last_bar", 0) + 1
+            continue
         ch = Chart(bars, prof)
         f = ch.features(len(bars) - 1)
         if f is None:
@@ -894,6 +944,10 @@ def cmd_bottom(a):
         if rows else {}
     for r in rows:
         r["fundamentals"] = fund.get(r["symbol"])
+        live = session_now(((data.get(r["symbol"]) or {}).get("meta") or {}), now, last)
+        if live:
+            live["pct_vs_last_close"] = round((live["price"] / r["close"] - 1) * 100, 2)
+        r["session_now"] = live
     _enrich(rows, ddata, now, last, a, prof)
     # pre-market (stage 3), as in swing
     day, cutoff, pm_note, pmdata = None, None, "", None
@@ -927,7 +981,7 @@ def cmd_bottom(a):
                day, cutoff.strftime("%H:%M"))) if pmdata is not None else ""),
            "premarket_checked": pmdata is not None, "premarket_note": pm_note or None,
            "universe": len(symbols), "liquid": len(liquid), "failed": len(symbols) - c1["fetched"] + nfail2,
-           "unchecked": len(stopped), "matched": len(rows), "fundamentals_ok": fund_ok,
+           "unchecked": len(stopped), "matched": len(rows), "volume_from_bars": c1["volume_from_bars"], "fundamentals_ok": fund_ok,
            "fundamentals_note": None if ua or a.sec_offline else
            "no SEC User-Agent: set sec_user_agent in trader/config.json (your name and email) or SEC_USER_AGENT",
            "source": "yahoo spark 1d 1y (stage 1), v8 chart 1d %s (stage 2), SEC XBRL company facts, "
@@ -953,6 +1007,10 @@ def cmd_bottom(a):
         "{:,}".format(c1["fetched"]), "{:,}".format(len(symbols)), "{:,}".format(len(liquid)),
         scan._n(a.min_price), "{:,}".format(a.min_volume),
         (", %d with no close from %s" % (c1["old_close"], last)) if c1["old_close"] else ""))
+    if c1["volume_from_bars"]:
+        print("Session running: Yahoo's volume is today's so far, so the volume floor of %s charts is checked on the "
+              "last COMPLETE daily bar (%s) in stage 2; the live price and volume are shown apart." % (
+                  "{:,}".format(c1["volume_from_bars"]), last))
     print("Stage 2: %s charts checked%s%s; %d matched." % (
         "{:,}".format(len(liquid) - len(stopped)), (" (%d failed)" % nfail2) if nfail2 else "",
         (" (%s)" % ", ".join("%d %s" % (v, k.replace("_", " ")) for k, v in sorted(reasons.items()))) if reasons

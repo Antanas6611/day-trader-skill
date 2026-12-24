@@ -330,6 +330,7 @@ def cmd_research(a):
 
 STAGE_METRICS = ("recovered_pct", "rise_from_longterm_pct", "rise_from_local_pct", "rr_old", "rr_new")
 STAGE_HORIZONS = (20, 60, 105)
+ATR_FLOORS = (0.5, 1.0, 1.5)        # tested only: the order's R:R with the risk at least k x ATR(14)
 
 
 def stage_records(charts, prof, horizons=STAGE_HORIZONS, min_price=5.0, min_volume=1000000):
@@ -359,7 +360,9 @@ def stage_records(charts, prof, horizons=STAGE_HORIZONS, min_price=5.0, min_volu
                 hi = bottom.range_max(ch, i + 1, i + h)
                 out[h] = (bars[i + h]["c"] / entry - 1, lo / entry - 1, hi / entry - 1, lo < f["invalidation"])
             recs.append({"sym": sym, "i": i, "date": b["date"], "signals": len(f["signals"]),
-                         "dv": b["c"] * (b["v"] or 0), "out": out,
+                         "dv": b["c"] * (b["v"] or 0), "out": out, "reward": st["reward"],
+                         "risk_sup": (f["close"] - f["support"]) if f["support"] is not None and
+                         f["close"] > f["support"] else None, "atr": st["atr"],
                          **{k: st[k] for k in STAGE_METRICS}})
     return recs
 
@@ -417,25 +420,39 @@ def ranking(recs, split, top=10, horizons=STAGE_HORIZONS, cost=0.2):
             seen.add(wk)
             days.append(d)
     inf = float("inf")
+
+    def floored(k):
+        def rr(r):
+            if r["reward"] is None or r["risk_sup"] is None:
+                return -inf
+            risk = max(r["risk_sup"], k * r["atr"]) if (k and r["atr"]) else r["risk_sup"]
+            return r["reward"] / risk
+        return lambda r: (-r["signals"], -rr(r), -r["dv"], r["sym"])
     keys = {"old": lambda r: (-r["signals"], -(r["rr_old"] if r["rr_old"] is not None else -inf), -r["dv"], r["sym"]),
             "new": lambda r: (-r["signals"], -(r["rr_new"] if r["rr_new"] is not None else -inf), -r["dv"], r["sym"])}
+    for k in ATR_FLOORS:
+        keys["new_atr%s" % k] = floored(k)
     res = {}
     for period in ("train", "test"):
         ds = [d for d in days if (d < split) == (period == "train")]
-        picks = {"old": [], "new": [], "all": []}
+        picks = {k: [] for k in keys}
+        picks["all"] = []
         overlap = []
+        tiny = []
         for d in ds:
             day = by_day[d]
+            for k in keys:
+                picks[k] += sorted(day, key=keys[k])[:top]
             a = sorted(day, key=keys["old"])[:top]
             b = sorted(day, key=keys["new"])[:top]
-            picks["old"] += a
-            picks["new"] += b
+            tiny += [1 if (x["atr"] and x["risk_sup"] is not None and x["risk_sup"] < 0.5 * x["atr"]) else 0 for x in b]
             picks["all"] += day
             overlap.append(len({x["sym"] for x in a} & {x["sym"] for x in b}) / float(max(1, min(top, len(day)))))
         for h in horizons:
             res["%s|%d" % (period, h)] = {k: _stats(v, h, cost) for k, v in picks.items()}
         res["%s|weeks" % period] = len(ds)
         res["%s|overlap_pct" % period] = round(100 * st.mean(overlap), 1) if overlap else None
+        res["%s|new_top_risk_under_half_atr_pct" % period] = round(100 * st.mean(tiny), 1) if tiny else None
     return res
 
 
@@ -484,8 +501,10 @@ def cmd_stage(a):
                 print("  Q%d %s" % (k, cell(s)))
     for key in sorted(k for k in rk if "|" in k and k.split("|")[1].isdigit()):
         print("\nRanking %s, top %d a week (old = R:R to base low, new = R:R to nearest support):" % (key, a.top))
-        for k in ("old", "new", "all"):
-            print("  %-4s %s" % (k, cell(rk[key][k])))
+        for k in ["old", "new"] + ["new_atr%s" % x for x in ATR_FLOORS] + ["all"]:
+            print("  %-10s %s" % (k, cell(rk[key][k])))
+    print("\nNew top 10 with the risk to support under half an ATR: train %s%%, test %s%%." % (
+        rk["train|new_top_risk_under_half_atr_pct"], rk["test|new_top_risk_under_half_atr_pct"]))
     print("\nOverlap of the two top lists: train %s%%, test %s%%. Survivorship: today's listed stocks only. (%.0f s)"
           % (rk["train|overlap_pct"], rk["test|overlap_pct"], time.time() - t0))
     if not a.no_write:
