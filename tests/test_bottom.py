@@ -8,6 +8,7 @@ import shutil
 import tempfile
 import unittest
 from contextlib import redirect_stdout, redirect_stderr
+from unittest import mock
 
 from _load import load, FIX
 
@@ -292,6 +293,15 @@ class Cli(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp)
+        # Hermetic: no SEC User-Agent from the environment, and no real network.
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("SEC_USER_AGENT", None)
+        net = mock.patch("urllib.request.urlopen",
+                         side_effect=AssertionError("test must not make network requests"))
+        net.start()
+        self.addCleanup(net.stop)
         self.chart = os.path.join(self.tmp, "charts.json")
         bars = fall_then_turn()
         ts = lambda d: int((scan.eastern_to_utc(datetime.datetime(d.year, d.month, d.day, 9, 30)) -
