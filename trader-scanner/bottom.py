@@ -690,6 +690,140 @@ def add_stage(row, ch, f, bars):
     return row
 
 
+# ---------------------------------------------------------------- money flow (shown, never a filter or an order)
+
+# Fixed from `flow-research` (run 2026-12-24, 4,082 charts, one sample per chart and week, BOTTOM_REVERSAL
+# matches, quintile edges from the train period 2017-2022 only). fail_* = share of matches whose low later broke
+# the base low within 105 sessions; med_* = median return over 105 sessions after 0.2 % costs; per quintile
+# Q1 (lowest value) .. Q5, then all matches with data. Test = 2023-2026, never used to set anything.
+FLOW_RESEARCH = {
+    "run": "flow-research 2026-12-24, BOTTOM_REVERSAL matches, 105 sessions",
+    "cmf60": {"edges": [-0.0653, -0.018, 0.023, 0.0719],
+              "fail_test": [35.3, 29.6, 25.6, 21.6, 15.7, 24.6], "fail_train": [29.2, 26.5, 27.5, 27.3, 27.6, 27.6],
+              "med_test": [0.12, 2.34, 2.89, 2.86, 2.19, 2.14], "med_train": [7.42, 7.81, 5.76, 4.61, 1.58, 5.39]},
+    "obv_flow20": {"edges": [-0.1299, 0.0133, 0.1343, 0.2735],
+                   "fail_test": [29.2, 28.4, 25.8, 22.4, 17.7, 24.6],
+                   "fail_train": [33.3, 29.1, 26.9, 26.1, 22.6, 27.6],
+                   "med_test": [2.48, 1.58, 2.55, 2.74, 1.25, 2.14], "med_train": [5.46, 7.01, 7.43, 4.74, 2.64, 5.39]},
+    "mfi14": {"edges": [39.9479, 50.0178, 58.3763, 67.5691],
+              "fail_test": [30.5, 27.5, 25.5, 22.8, 17.8, 24.6], "fail_train": [33.9, 29.3, 27.0, 24.9, 22.9, 27.6],
+              "med_test": [2.71, 2.46, 2.02, 2.11, 1.47, 2.14], "med_train": [5.22, 7.14, 6.78, 5.8, 2.11, 5.39]},
+    "short_vol_ratio20": {"edges": [0.373, 0.4294, 0.4833, 0.5431],
+                          "fail_test": [24.5, 24.2, 24.6, 25.0, 26.5, 25.2],
+                          "fail_train": [25.8, 25.6, 26.5, 28.2, 32.9, 27.8],
+                          "med_test": [2.31, 1.92, 1.6, 1.61, 1.02, 1.54],
+                          "med_train": [7.89, 6.81, 6.86, 5.15, 1.96, 5.71]},
+}
+FLOW_KEYS = ("cmf60", "obv_flow20", "mfi14")              # bottom reliability; short volume only as extra
+FLOW_LEGEND_LT = [
+    "CMF 60 (Chaikin Money Flow, 60 d.): ar uždarymai dažniau arti dienos maksimumo (+) ar minimumo (-), "
+    "pasvertus apyvarta. Apytikslis indikatorius iš dienos žvakių, ne tikri pavedimai.",
+    "OBV srautas 20 d.: apyvarta kilimo dienomis minus apyvarta kritimo dienomis per 20 d., padalinta iš visos "
+    "20 d. apyvartos (-1..+1). Apytikslis indikatorius.",
+    "MFI 14 (Money Flow Index): RSI tipo rodiklis (0-100), skaičiuojamas iš kainos ir apyvartos. Apytikslis "
+    "indikatorius.",
+    "FINRA short volume 20 d. (tik papildoma informacija): short pardavimų dalis ne biržos (TRF) apyvartoje per "
+    "20 d. Tikri FINRA praneštų sandorių duomenys, bet tai ne short interest: dažniausiai rinkos formuotojai "
+    "parduoda short, kad įvykdytų pirkėjų pavedimus. Statistinė nauda silpna.",
+    "Grupė Q1..Q5: vieta tarp istorinių BOTTOM_REVERSAL atvejų (CMF, OBV, MFI: Q1 = silpniausias srautas, Q5 = "
+    "stipriausias; short volume: Q1 = mažiausia short dalis, Q5 = didžiausia); ribos nustatytos iš 2017-2022 m. "
+    "duomenų.",
+    "DUGNO PATIKIMUMAS (ne grąžos prognozė): 'nepasitvirtino X %' = kiek istorinių atvejų toje grupėje kaina per "
+    "105 sesijas nukrito žemiau bazės dugno (testavimo laikotarpis 2023-2026; visų atvejų vidurkis ~25 %).",
+    "GRĄŽOS PROGNOZĖ: nė vienas šių rodiklių istoriškai neprognozavo didesnės grąžos; stipriausio srauto grupės "
+    "mediana nebuvo didesnė už visų atvejų medianą. Todėl jie rodomi tik kaip rizikos informacija.",
+]
+
+
+def flow_group(name, x):
+    """-> (quintile 1..5, failed-bottom % of that quintile in the test period) or (None, None)."""
+    if x is None:
+        return None, None
+    e = FLOW_RESEARCH[name]["edges"]
+    q = sum(1 for t in e if x >= t)
+    return q + 1, FLOW_RESEARCH[name]["fail_test"][q]
+
+
+def add_flow(rows, bars_by, last, a):
+    """Money flow at the last complete session for every row (needs >= 130 sessions). FINRA's Reg SHO files are
+    read for the last 80 sessions (cached in trader/cache/finra/regsho); a missing file stays missing."""
+    import flow_data
+    import flow_research
+    if not rows:
+        return {"status": "no_rows"}
+    wanted = {r["symbol"] for r in rows}
+    days = sorted({b["date"] for r in rows for b in bars_by[r["symbol"]][-80:]})
+    reg, errors = {}, 0
+    if not getattr(a, "no_finra", False) and not getattr(a, "offline", None):
+        folder = os.path.join(a.cache_dir, "finra")
+
+        def one(d):
+            try:
+                return flow_data.regsho_day(d, folder, wanted)
+            except Exception:  # noqa: BLE001 - FINRA down: short volume stays n/a
+                return "error"
+        for d, doc in sorted(bd.parallel_map(one, days, getattr(a, "workers", bd.WORKERS)).items()):
+            if doc == "error":
+                errors += 1
+            elif doc:
+                for sym, val in doc["data"].items():
+                    if sym in wanted:
+                        reg.setdefault(sym, {})[d] = val
+    for r in rows:
+        bars = bars_by[r["symbol"]]
+        i = len(bars) - 1
+        m = flow_research.features(bars, reg.get(r["symbol"], {}), [], i, flow_research.prepare(bars)) \
+            if i >= 130 else None
+        out = {"as_of": last.isoformat()}
+        for k in FLOW_KEYS + ("short_vol_ratio20",):
+            x = None if m is None else m.get(k)
+            q, fail = flow_group(k, x)
+            out[k] = None if x is None else round(x, 4)
+            out[k + "_group"] = q
+            out[k + "_failed_bottom_pct_hist"] = fail
+        out["weak"] = [k for k in FLOW_KEYS if out[k + "_group"] in (1, 2)]
+        out["strong"] = [k for k in FLOW_KEYS if out[k + "_group"] in (4, 5)]
+        r["flow"] = out
+    n_sv = sum(1 for r in rows if r["flow"]["short_vol_ratio20"] is not None)
+    return {"status": "ok", "finra_days": len({d for v in reg.values() for d in v}), "finra_errors": errors,
+            "short_volume_rows": n_sv, "research": FLOW_RESEARCH["run"]}
+
+
+FLOW_NAMES = {"cmf60": "CMF 60", "obv_flow20": "OBV 20 d.", "mfi14": "MFI 14"}
+
+
+def flow_table(rows, plain=False):
+    hdr = ["#", "Ticker", "CMF 60 (grupė; istoriškai nepasitvirtino)", "OBV srautas 20 d. (grupė; nepasitvirtino)",
+           "MFI 14 (grupė; nepasitvirtino)", "Dugno patikimumas (tik rizikos informacija)",
+           "FINRA short volume 20 d. (papildomai)"]
+    body = []
+    for r in rows:
+        fl = r.get("flow") or {}
+
+        def cell(k, fmt):
+            x = fl.get(k)
+            if x is None:
+                return "n/a"
+            return "%s (Q%d; %.0f %%)" % (fmt % x, fl[k + "_group"], fl[k + "_failed_bottom_pct_hist"])
+        weak, strong = fl.get("weak") or [], fl.get("strong") or []
+        if not fl or all(fl.get(k) is None for k in FLOW_KEYS):
+            summ = "n/a"
+        else:
+            parts = []
+            if strong:
+                parts.append("stiprus srautas: " + ", ".join(FLOW_NAMES[k] for k in strong))
+            if weak:
+                parts.append("silpnas srautas: " + ", ".join(FLOW_NAMES[k] for k in weak))
+            summ = "; ".join(parts) or "vidutinis srautas"
+        sv = fl.get("short_vol_ratio20")
+        svc = "n/a" if sv is None else "%.0f %% (Q%d)" % (sv * 100, fl["short_vol_ratio20_group"])
+        body.append((r.get("rank") or "-", scan.ticker_link(r["symbol"]), cell("cmf60", "%+.3f"),
+                     cell("obv_flow20", "%+.2f"), cell("mfi14", "%.0f"), summ, svc))
+    if plain:
+        return ["  " + "  ".join(str(c) for c in b) for b in body]
+    return scan.md_table(hdr, body)
+
+
 RANK_KEYS = ("rr_nearest", "near_support_atr")
 
 
@@ -1037,7 +1171,7 @@ def cmd_bottom(a):
         scan.progress(a, "Stage 2: v8 daily charts (%s) for %s liquid charts (one request each, cache %s)..."
                       % (a.range, "{:,}".format(len(liquid)), "on" if cache else "off"))
         ddata, dfailed, stopped = bd.fetch_charts_parallel(liquid, a.range, cache, a.workers, a, label="v8 " + a.range)
-    rows, reasons, nfail2 = [], {}, 0
+    rows, reasons, nfail2, bars_by = [], {}, 0, {}
     for sym in liquid:
         if sym not in ddata:
             nfail2 += 1
@@ -1061,6 +1195,7 @@ def cmd_bottom(a):
         if not matches(f, prof):
             continue
         rows.append(add_stage(row_from(sym, f, bars, prof), ch, f, bars))
+        bars_by[sym] = bars
     # fundamentals for every match (shown, never a filter)
     ua = _facts().user_agent(a.user_agent, a.config)   # the CLI, SEC_USER_AGENT or sec_user_agent; never made up
     fund = fetch_fundamentals([r["symbol"] for r in rows], last, ua, a.cache_dir, a, offline=a.sec_offline) \
@@ -1072,6 +1207,7 @@ def cmd_bottom(a):
             live["pct_vs_last_close"] = round((live["price"] / r["close"] - 1) * 100, 2)
         r["session_now"] = live
     a._av = run_av(rows, a, scan.to_eastern(now).date())
+    a._flow = add_flow(rows, bars_by, last, a)
     _enrich(rows, ddata, now, last, a, prof)
     # pre-market (stage 3), as in swing
     day, cutoff, pm_note, pmdata = None, None, "", None
@@ -1105,7 +1241,8 @@ def cmd_bottom(a):
                day, cutoff.strftime("%H:%M"))) if pmdata is not None else ""),
            "premarket_checked": pmdata is not None, "premarket_note": pm_note or None,
            "universe": len(symbols), "liquid": len(liquid), "failed": len(symbols) - c1["fetched"] + nfail2,
-           "unchecked": len(stopped), "matched": len(rows), "alpha_vantage": getattr(a, "_av", None), "volume_from_bars": c1["volume_from_bars"], "fundamentals_ok": fund_ok,
+           "unchecked": len(stopped), "matched": len(rows), "alpha_vantage": getattr(a, "_av", None),
+           "money_flow": getattr(a, "_flow", None), "money_flow_legend": FLOW_LEGEND_LT, "volume_from_bars": c1["volume_from_bars"], "fundamentals_ok": fund_ok,
            "fundamentals_note": None if ua or a.sec_offline else
            "no SEC User-Agent: set sec_user_agent in trader/config.json (your name and email) or SEC_USER_AGENT",
            "source": "yahoo spark 1d 1y (stage 1), v8 chart 1d %s (stage 2), SEC XBRL company facts, "
@@ -1162,6 +1299,10 @@ def cmd_bottom(a):
         print("\n".join(table(hits[:a.show], a.plain)))
         print("Stage, upside, risk and valuation (shown, never a filter; the order above is unchanged):")
         print("\n".join(stage_table(hits[:a.show], a.plain)))
+        print("Pinigų srautas ir dugno patikimumas (tik informacija, ne filtras ir ne rikiavimas):")
+        print("\n".join(flow_table(hits[:a.show], a.plain)))
+        for line in FLOW_LEGEND_LT:
+            print("  - " + line)
         alt = sorted(hits, key=lambda r: r.get("rank_alt") or 10 ** 9)[:a.show]
         print("Alternative order (the distance to the nearest support in ATR, smallest first; the same %d charts):"
               % len(hits))
@@ -1380,6 +1521,9 @@ def cmd_report(a):
             lines += table(hits)
             lines += ["", "Stage, upside, risk and valuation (shown, never a filter):", ""]
             lines += stage_table(hits)
+            lines += ["", "Pinigų srautas ir dugno patikimumas (tik informacija, ne filtras ir ne rikiavimas):", ""]
+            lines += flow_table(hits)
+            lines += [""] + ["- " + x for x in (doc.get("money_flow_legend") or FLOW_LEGEND_LT)]
             lines += ["", "Alternative order (distance to the nearest support in ATR):", ""]
             lines += table(sorted(hits, key=lambda r: r.get("rank_alt") or 10 ** 9)[:10])
             if doc.get("deals"):
@@ -1412,6 +1556,7 @@ def add_parsers(sub, common, swing_common):
     p.add_argument("--config", default="trader/config.json")
     p.add_argument("--at", help="cut the pre-market clock at this New York time, HH:MM")
     p.add_argument("--extra-offline", metavar="DIR", help="SYM.json profiles (class, headlines, events) for replays")
+    p.add_argument("--no-finra", action="store_true", help="do not read FINRA Reg SHO files (short volume n/a)")
     p.add_argument("--no-av", action="store_true", help="do not ask Alpha Vantage today (stored answers still shown)")
     p.add_argument("--workers", type=int, default=bd.WORKERS, help="parallel Yahoo requests (%d; 1 = one at a time)"
                    % bd.WORKERS)

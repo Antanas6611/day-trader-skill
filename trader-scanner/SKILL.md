@@ -408,6 +408,17 @@ answers in the same order (checked by replaying one recorded set of Yahoo
 answers to both: identical output in all three). On 2026-12-24 after the
 close: daily 172 s -> 14 s, orb 294 s -> 30 s, swing 321 s -> 49 s.
 
+Money flow (shown, never a filter or an order): every match gets CMF 60, the
+20-session OBV flow and MFI 14 from its daily bars, and FINRA's Reg SHO short
+volume share over 20 sessions (cached in `trader/cache/finra/regsho`; a day
+FINRA has not published stays missing). Each is placed in the quintile of
+the historical BOTTOM_REVERSAL matches (edges from 2017-2022) with that
+quintile's share of failed bottoms in 2023-2026 (`FLOW_RESEARCH` in
+bottom.py). It reads as bottom reliability, not as a return forecast: the
+strongest-flow quintile did not have a higher median return. Short volume is
+extra information only (weak). The table's legend is in Lithuanian.
+`--no-finra` skips FINRA.
+
 Research commands (nothing here feeds the scan): `bottom-stability` (the
 two orders by year, top 5/10/20 and market regime; `--exclude FILE` for
 charts not used to build them) and `flow-research` (OBV, Chaikin money flow,

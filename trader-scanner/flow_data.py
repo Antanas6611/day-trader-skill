@@ -53,20 +53,33 @@ def parse_regsho(text, wanted=None):
 def regsho_day(day, folder, wanted):
     """One day's file, filtered and cached. None when FINRA has no file (holiday or before 2018-08)."""
     f = os.path.join(folder, "regsho", "%s.json" % day.isoformat())
+    wanted = None if wanted is None else set(wanted)
+    old = None
     if os.path.exists(f):
         with open(f, encoding="utf-8") as fh:
-            doc = json.load(fh)
-        return doc if doc.get("status") == "ok" else None
+            old = json.load(fh)
+        asked = old.get("asked")             # None: every symbol was kept; old files have no key: unknown
+        if old.get("status") != "ok":
+            return None
+        if "asked" in old and (asked is None or (wanted is not None and wanted <= set(asked))):
+            return old
+        if "asked" not in old and wanted is not None and wanted <= set(old.get("data", {})):
+            return old
     try:
         text, _ = _get(REGSHO % day.strftime("%Y%m%d"))
-        doc = {"status": "ok", "data": parse_regsho(text, wanted)}
+        if old is not None and wanted is not None:
+            wanted = wanted | set(old.get("asked") or old.get("data", {}))
+        doc = {"status": "ok", "data": parse_regsho(text, wanted), "asked": None if wanted is None else sorted(wanted)}
     except urllib.error.HTTPError as e:
         if e.code not in (403, 404):
             raise
         doc = {"status": "missing"}
+        if (_dt.date.today() - day).days <= 5:      # maybe not published yet: ask again next time
+            return None
     os.makedirs(os.path.dirname(f), exist_ok=True)
-    with open(f, "w", encoding="utf-8") as fh:
+    with open(f + ".tmp", "w", encoding="utf-8") as fh:
         json.dump(doc, fh)
+    os.replace(f + ".tmp", f)
     return doc if doc["status"] == "ok" else None
 
 

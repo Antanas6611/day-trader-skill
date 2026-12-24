@@ -407,3 +407,37 @@ class AlphaVantageKeyNeverShown(unittest.TestCase):
                 blob += fh.read()
         self.assertNotIn(secret, blob)
         self.assertEqual(r["errors"], {"BAD": "RuntimeError"})
+
+
+class MoneyFlowColumns(unittest.TestCase):
+    def test_groups_and_failed_share_come_from_the_research(self):
+        self.assertEqual(bottom.flow_group("cmf60", None), (None, None))
+        self.assertEqual(bottom.flow_group("cmf60", -0.5), (1, 35.3))
+        self.assertEqual(bottom.flow_group("cmf60", 0.5), (5, 15.7))
+        self.assertEqual(bottom.flow_group("mfi14", 55.0), (3, 25.5))
+
+    def test_table_never_invents_values(self):
+        rows = [{"symbol": "BRK.B", "rank": 1, "flow": {k: None for k in
+                                                     ("cmf60", "obv_flow20", "mfi14", "short_vol_ratio20")}}]
+        t = "\n".join(bottom.flow_table(rows))
+        self.assertIn("?t=BRK-B", t)
+        self.assertEqual(t.count("n/a"), 5)
+
+    def test_regsho_cache_refetches_for_new_symbols(self):
+        import flow_data
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        calls = []
+        text = "Date|Symbol|ShortVolume|ShortExemptVolume|TotalVolume|Market\n" \
+               "20260105|AAA|10|0|30|Q\n20260105|BBB|5|0|20|Q\n"
+        orig = flow_data._get
+        flow_data._get = lambda url, data=None, timeout=60: (calls.append(url) or (text, {}))
+        self.addCleanup(setattr, flow_data, "_get", orig)
+        d = datetime.date(2026, 1, 5)
+        self.assertEqual(flow_data.regsho_day(d, tmp, {"AAA"})["data"], {"AAA": [10.0, 0.0, 30.0]}
+                         if False else {"AAA": (10.0, 0.0, 30.0)})
+        flow_data.regsho_day(d, tmp, {"AAA"})
+        self.assertEqual(len(calls), 1)                       # cached
+        doc = flow_data.regsho_day(d, tmp, {"BBB"})           # a new symbol: asked again, both kept
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(sorted(doc["data"]), ["AAA", "BBB"])
