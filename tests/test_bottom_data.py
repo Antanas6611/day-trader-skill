@@ -385,3 +385,25 @@ class Parallel(unittest.TestCase):
         finally:
             bd.scan.yahoo_get = orig
         self.assertEqual((len(out), len(failed), len(unchecked)), (0, bd.MAX_429, 30 - bd.MAX_429))
+
+
+class AlphaVantageKeyNeverShown(unittest.TestCase):
+    def test_key_not_in_errors_store_or_valuation(self):
+        av = bottom.av
+        av.SLEEP = lambda s: None
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        store = av.Store(tmp)
+        secret = "SECRETKEY987"
+
+        def get(url):
+            if "BAD" in url:
+                raise RuntimeError("failed to open %s" % url)        # an error that carries the URL
+            return json.dumps({"Symbol": "OK", "ForwardPE": "10"})
+        r = av.collect(["BAD", "OK"], store, datetime.date(2026, 12, 24), secret, 25, 30, get=get)
+        blob = json.dumps(r) + json.dumps(av.valuation_row(store, "OK"))
+        for f in os.listdir(tmp):
+            with open(os.path.join(tmp, f)) as fh:
+                blob += fh.read()
+        self.assertNotIn(secret, blob)
+        self.assertEqual(r["errors"], {"BAD": "RuntimeError"})

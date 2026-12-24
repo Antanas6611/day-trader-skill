@@ -1492,9 +1492,28 @@ def progress(a, msg):
         print(msg, file=sys.stderr)
 
 
+WORKERS = 6   # parallel Yahoo requests for daily, orb and swing (--workers; 1 = one at a time, the old way)
+
+
+def _workers(a):
+    return max(1, int(getattr(a, "workers", 1) or 1)) if a is not None else 1
+
+
+def _pmap(fn, items, workers):
+    """[fn(x) for x in items], `workers` at a time; the answer is in the order of items, whatever the timing."""
+    if workers <= 1 or len(items) <= 1:
+        return [fn(x) for x in items]
+    import concurrent.futures as cf
+    with cf.ThreadPoolExecutor(workers) as ex:
+        return list(ex.map(fn, items))
+
+
 def fetch_spark(symbols, rng, interval, pause, a=None, prepost=False, cache=None):
     """Batches of 20. -> ({SYM: series}, {SYM: error}). With a Cache, a batch already on disk
-    is read from it and costs no request and no pause."""
+    is read from it and costs no request and no pause. With a.workers > 1, the batches go out that many at a
+    time (no pause); the answer is the same as one at a time."""
+    if _workers(a) > 1:
+        return _fetch_spark_parallel(symbols, rng, interval, a, prepost, cache)
     data, failed = {}, {}
     batches = [symbols[i:i + SPARK_MAX] for i in range(0, len(symbols), SPARK_MAX)]
     asked = 0
@@ -1522,6 +1541,38 @@ def fetch_spark(symbols, rng, interval, pause, a=None, prepost=False, cache=None
                 failed[s] = "no data from Yahoo"
         if a is not None and len(batches) > 25 and (k + 1) % 50 == 0:
             progress(a, "  spark %d of %d requests" % (k + 1, len(batches)))
+    return data, failed
+
+
+def _fetch_spark_parallel(symbols, rng, interval, a, prepost, cache):
+    batches = [symbols[i:i + SPARK_MAX] for i in range(0, len(symbols), SPARK_MAX)]
+    done = [0]
+
+    def one(batch):
+        wanted = {to_yahoo(s): s for s in batch}
+        path = spark_path(batch, rng, interval, prepost)
+        text = cache.get(path) if cache is not None else None
+        try:
+            if text is None:
+                text = yahoo_get(path)
+                if cache is not None:
+                    cache.put(path, text)
+            got = parse_spark(text, wanted), None
+        except (ScanError, ValueError) as e:
+            got = None, str(e)
+        done[0] += 1
+        if a is not None and len(batches) > 25 and done[0] % 50 == 0:
+            progress(a, "  spark %d of %d requests" % (done[0], len(batches)))
+        return got
+    data, failed = {}, {}
+    for batch, (got, err) in zip(batches, _pmap(one, batches, _workers(a))):
+        for s in batch:
+            if err is not None:
+                failed[s] = err
+            elif s in got:
+                data[s] = got[s]
+            else:
+                failed[s] = "no data from Yahoo"
     return data, failed
 
 
@@ -1723,6 +1774,34 @@ def _n(x):
     return str(int(x)) if x == int(x) else "%.2f" % x
 
 
+def _orb_prefetch(data, symbols, day, cutoff, a, rng, sequential_confirm):
+    """A dry pass of scan_orb records which charts it asks for (in its own order); they are fetched
+    a.workers at a time; the real pass then gets exactly the answer (or the error) each would have had."""
+    wanted = []
+
+    def record(sym):
+        wanted.append(sym)
+        raise ScanError("dry pass")
+    scan_orb(data, symbols, day, cutoff, a.or_minutes, a.min_price, a.min_volume, record, a.max_confirm)
+
+    def one(sym):
+        try:
+            return ("ok", parse_chart(yahoo_get(chart_path(sym, rng, "%dm" % BAR_MIN)), sym))
+        except ScanError as e:
+            return ("err", e)
+    progress(a, "  stage 2: %d v8 charts, %d at a time" % (len(wanted), _workers(a)))
+    got = dict(zip(wanted, _pmap(one, wanted, _workers(a))))
+
+    def confirm(sym):
+        if sym not in got:
+            return sequential_confirm(sym)
+        kind, v = got[sym]
+        if kind == "err":
+            raise v
+        return v
+    return confirm
+
+
 def cmd_orb(a):
     t0 = time.time()
     now = parse_now(a.now)
@@ -1761,6 +1840,8 @@ def cmd_orb(a):
             if len(done) % 50 == 0:
                 progress(a, "  stage 2: %d v8 charts so far" % len(done))
             return parse_chart(yahoo_get(chart_path(sym, rng, "%dm" % BAR_MIN)), sym)
+        if _workers(a) > 1:
+            confirm = _orb_prefetch(data, symbols, day, cutoff, a, rng, confirm)
     hits, counts, failed2 = scan_orb(data, symbols, day, cutoff, a.or_minutes, a.min_price, a.min_volume, confirm,
                                      a.max_confirm)
     failed = dict(failed or {})
@@ -1950,7 +2031,10 @@ SWING_MAX_429 = 3       # stage 2 stops (PARTIAL) after this many 429s in a row,
 def fetch_daily_charts(symbols, rng, pause, cache, a=None, label="v8 daily charts"):
     """One v8 daily chart per symbol, cache first. A 429 that survives yahoo_get's own retry earns
     one SWING_COOLDOWN wait and a last try; SWING_MAX_429 such failures in a row stop the stage.
-    -> (series {SYM: series}, failed {SYM: why}, unchecked [SYM])."""
+    -> (series {SYM: series}, failed {SYM: why}, unchecked [SYM]). With a.workers > 1 the requests go out that
+    many at a time; SWING_MAX_429 failed requests in a row (in finishing order) stop new ones the same way."""
+    if _workers(a) > 1:
+        return _fetch_daily_parallel(symbols, rng, cache, a, label)
     out, failed, asked, in_a_row = {}, {}, 0, 0
     for k, sym in enumerate(symbols):
         path = chart_path(sym, rng, "1d")
@@ -1983,6 +2067,54 @@ def fetch_daily_charts(symbols, rng, pause, cache, a=None, label="v8 daily chart
         if a is not None and (k + 1) % 100 == 0:
             progress(a, "  %s: %d of %d" % (label, k + 1, len(symbols)))
     return out, failed, []
+
+
+def _fetch_daily_parallel(symbols, rng, cache, a, label):
+    import threading
+    lock = threading.Lock()
+    st = {"in_a_row": 0, "stop": False, "done": 0}
+
+    def one(sym):
+        path = chart_path(sym, rng, "1d")
+        text = cache.get(path) if cache is not None else None
+        try:
+            if text is None:
+                for tries in (0, 1):
+                    with lock:
+                        if st["stop"]:
+                            return ("unchecked", None)
+                    try:
+                        text = yahoo_get(path)
+                        with lock:
+                            st["in_a_row"] = 0
+                        break
+                    except ScanError as e:
+                        if "429" not in str(e):
+                            raise
+                        with lock:
+                            st["in_a_row"] += 1
+                            if st["in_a_row"] >= SWING_MAX_429:
+                                st["stop"] = True
+                                return ("failed", str(e))
+                        if tries == 0:
+                            SLEEP(SWING_COOLDOWN)
+                            continue
+                        raise
+                if cache is not None:
+                    cache.put(path, text)
+            res = ("ok", parse_chart(text, sym))
+        except ScanError as e:
+            res = ("failed", str(e))
+        with lock:
+            st["done"] += 1
+            if a is not None and st["done"] % 100 == 0:
+                progress(a, "  %s: %d of %d" % (label, st["done"], len(symbols)))
+        return res
+    res = _pmap(one, list(symbols), _workers(a))
+    out = {s: v for s, (k, v) in zip(symbols, res) if k == "ok"}
+    failed = {s: v for s, (k, v) in zip(symbols, res) if k == "failed"}
+    unchecked = [s for s, (k, _) in zip(symbols, res) if k == "unchecked"]
+    return out, failed, unchecked
 
 
 def _swing_universe(a):
@@ -2292,8 +2424,10 @@ def main(argv=None):
 
     p = sub.add_parser("daily", help="pre-market setups from daily closes")
     common(p, 5.0, 1000000)
+    p.add_argument("--workers", type=int, default=WORKERS, help="parallel requests (%d; 1 = one at a time)" % WORKERS)
     p = sub.add_parser("orb", help="opening-range breakouts so far today")
     common(p, 5.0, 0)
+    p.add_argument("--workers", type=int, default=WORKERS, help="parallel requests (%d; 1 = one at a time)" % WORKERS)
     p.add_argument("--or-minutes", type=int, default=15)
     p.add_argument("--max-confirm", type=int, default=MAX_CONFIRM,
                    help="v8 charts to fetch in stage 2, most traded first (%d; 0 = all)" % MAX_CONFIRM)
@@ -2321,6 +2455,7 @@ def main(argv=None):
     p = sub.add_parser("swing", help="2 to 5 day long swing setups, then their pre-market state")
     common(p, 5.0, 1000000)
     swing_common(p)
+    p.add_argument("--workers", type=int, default=WORKERS, help="parallel requests (%d; 1 = one at a time)" % WORKERS)
     p.set_defaults(out="trader/swing.json")
     p.add_argument("--max-confirm", type=int, default=0, help="stage-2 charts to check (0 = every candidate)")
     p.add_argument("--pm-offline", metavar="PATH", help="pre-market spark answer instead of the network")

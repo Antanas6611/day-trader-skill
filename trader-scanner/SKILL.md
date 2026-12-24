@@ -313,9 +313,12 @@ code; every number is a key of `BOTTOM_PROFILE` ("trial", override with
 `--profile FILE`, or `--drawdown-pct` / `--stabilization-weeks` for one run).
 
 1. Stage 1: the whole universe, spark daily closes (the swing mode's cached
-   request): the $5 / 1,000,000-share floors and a close from the last
-   complete session.
-2. Stage 2: every liquid chart, its v8 daily chart over 10 years (cached).
+   request): the $5 floor on the last complete close and a close from the
+   last complete session.
+2. Stage 2: every chart at or above $5, its v8 daily chart over 10 years
+   (cached). R4: the average volume of the last 20 COMPLETE sessions at
+   least 1,000,000 shares (one half day or one busy day does not decide it).
+   The history and research commands use the same R4.
    Weekly (Monday-Friday) and monthly bars are built from it; the current
    week and month are to date and end at the last complete session.
 3. The rule, all on bars up to the last complete session:
@@ -385,12 +388,14 @@ code; every number is a key of `BOTTOM_PROFILE` ("trial", override with
 7. Order, no weighted score: most reversal signs, then fewest known red flags
    (then fewest missing), then largest reward:risk to target 1 with the risk
    to the nearest support, then dollars traded. A bigger drawdown alone never
-   ranks a chart higher.
+   ranks a chart higher. The alternative order (`rank_alt`, the "Alt #"
+   column and a second table) puts the smallest distance to the nearest
+   support in ATR first, with the same other keys; `ranking.key` swaps which
+   one is the main order. Both keep every chart.
 
 While a session runs, Yahoo's price and volume are today's so far. The rule,
-the levels and R4 use only the last COMPLETE daily bar (the volume floor is
-then checked on that v8 bar in stage 2, so a thin morning never empties the
-scan); the live price, its change from the last close and today's volume are
+the levels and R4 use only COMPLETE daily bars (the volume floor is checked
+on the v8 bars in stage 2, so a thin morning never empties the scan); the live price, its change from the last close and today's volume are
 shown apart (`session_now`, `complete: false`). The swing mode does the same
 for its stage-1 floors (nothing else in swing changed).
 
@@ -398,6 +403,17 @@ Speed: bottom sends its Yahoo requests `--workers` (6) at a time (spark,
 v8 charts, profiles, dividends, Yahoo fundamentals); 400 charts at 6 gave 11
 a second with no 429. Six 429s in a row stop new requests and the rest is
 listed as unchecked, never made up. `--workers 1` is the old one-at-a-time.
+daily, orb and swing take `--workers` (6) too: the same requests, the same
+answers in the same order (checked by replaying one recorded set of Yahoo
+answers to both: identical output in all three). On 2026-12-24 after the
+close: daily 172 s -> 14 s, orb 294 s -> 30 s, swing 321 s -> 49 s.
+
+Research commands (nothing here feeds the scan): `bottom-stability` (the
+two orders by year, top 5/10/20 and market regime; `--exclude FILE` for
+charts not used to build them) and `flow-research` (OBV, Chaikin money flow,
+MFI, relative volume, range in ATR, Wyckoff effort vs result, and FINRA's
+Reg SHO short volume, off-exchange share and ATS dark-pool share, kept in
+`trader/cache/finra`; quintiles from the train period, horizons 20/40/60/105).
 
 `bottom-history` replays every variant of the grid (drawdown 15/20/30/40/50 %
 x stabilization 1/2/4/8 weeks) walk-forward on 10 years: for horizons 2, 3, 5,

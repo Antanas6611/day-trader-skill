@@ -361,10 +361,25 @@ class Cli(unittest.TestCase):
         self.assertIsNone(b["session_now"])
 
     def test_order_uses_rr_to_support_and_shows_both(self):
-        rows = [{"symbol": s, "signals": ["a"], "reward_risk": old, "dollar_volume": 1, "stage": {"rr_rank": new}}
-                for s, old, new in (("A", 5.0, 0.5), ("B", 0.1, 3.0), ("C", 1.0, None))]
+        rows = [{"symbol": s, "signals": ["a"], "reward_risk": old, "dollar_volume": 1,
+                 "stage": {"rr_rank": new, "risk_support_atr": atr}}
+                for s, old, new, atr in (("A", 5.0, 0.5, 0.2), ("B", 0.1, 3.0, 1.5), ("C", 1.0, None, None))]
         hits, _ = bottom.rank(rows)
         self.assertEqual([r["symbol"] for r in hits], ["B", "A", "C"])
+        self.assertEqual({r["symbol"]: r["rank_alt"] for r in hits}, {"A": 1, "B": 2, "C": 3})
+        hits, _ = bottom.rank(rows, "near_support_atr")
+        self.assertEqual([r["symbol"] for r in hits], ["A", "B", "C"])
+        self.assertEqual(len(hits), 3)                                     # nothing dropped
+
+    def test_r4_is_the_20_session_average_volume(self):
+        bars = [{"c": 10.0, "v": 3e6} for _ in range(25)]
+        bars[-1] = {"c": 10.0, "v": 100.0}                                # one thin day (a half day)
+        self.assertTrue(bottom.liquid_at(bars, 24, 5, 1e6))
+        thin = [{"c": 10.0, "v": 5e5} for _ in range(25)]
+        thin[-1] = {"c": 10.0, "v": 9e6}                                  # one busy day does not make it liquid
+        self.assertFalse(bottom.liquid_at(thin, 24, 5, 1e6))
+        self.assertFalse(bottom.liquid_at(bars, 10, 5, 1e6))               # fewer than 20 complete bars
+        self.assertFalse(bottom.liquid_at(bars, 24, 11, 1e6))
 
     def test_report(self):
         b = os.path.join(self.tmp, "bottom.json")

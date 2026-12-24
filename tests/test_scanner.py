@@ -987,6 +987,46 @@ class SwingLevels(unittest.TestCase):
         self.assertEqual((counts["fetched"], counts["old_close"], counts["scanned"]), (2, 1, 1))
 
 
+class ParallelFetch(unittest.TestCase):
+    """--workers 6 must give exactly what --workers 1 gives, whatever order the answers arrive in."""
+
+    def setUp(self):
+        import random
+        import time as _t
+        self.orig = scan.yahoo_get
+
+        def fake(path):
+            _t.sleep(random.random() / 500)
+            if "BAD" in path:
+                raise scan.ScanError("Yahoo answered HTTP 404 for x")
+            if "/v7/finance/spark" in path:
+                syms = path.split("symbols=")[1].split("&")[0].split(",")
+                return json.dumps({"spark": {"result": [{"symbol": y, "response": [{
+                    "meta": {"symbol": y, "regularMarketPrice": 10.0 + len(y)},
+                    "timestamp": [ts("2026-11-03 09:30"), ts("2026-11-04 09:30")],
+                    "indicators": {"quote": [{"close": [9.0, 10.0 + len(y)]}]}}]} for y in syms if y != "GONE"]}})
+            sym = path.split("/chart/")[1].split("?")[0]
+            return json.dumps({"chart": {"result": [{"meta": {"symbol": sym},
+                                                     "timestamp": [ts("2026-11-04 09:30")],
+                                                     "indicators": {"quote": [{"open": [1.0], "high": [2.0],
+                                                                               "low": [0.5], "close": [1.5 + len(sym)],
+                                                                               "volume": [1e6]}]}}]}})
+        scan.yahoo_get = fake
+        self.addCleanup(setattr, scan, "yahoo_get", self.orig)
+        self.syms = ["S%d" % k for k in range(87)] + ["GONE", "BAD"]
+
+    def test_spark_and_daily_charts_same_answer(self):
+        A = lambda w: type("A", (), {"workers": w, "quiet": True, "json": False})()
+        one = scan.fetch_spark(self.syms, "1y", "1d", 0, A(1))
+        six = scan.fetch_spark(self.syms, "1y", "1d", 0, A(6))
+        self.assertEqual(one, six)
+        self.assertIn("GONE", one[1])
+        d1 = scan.fetch_daily_charts(self.syms, "1y", 0, None, A(1))
+        d6 = scan.fetch_daily_charts(self.syms, "1y", 0, None, A(6))
+        self.assertEqual(d1, d6)
+        self.assertIn("BAD", d1[1])
+
+
 class SwingLiveSession(unittest.TestCase):
     def test_todays_part_volume_does_not_empty_stage_one(self):
         """At 10:05 on Nov 5 Yahoo's volume is Nov 5 so far: stage 1 uses Nov 4's close and leaves the volume

@@ -192,7 +192,7 @@ def research(charts, spy_bars, prof, horizons=HORIZONS, split=None, min_price=5.
         busy = {(r, h): -1 for r in rules for h in horizons}
         for i in range(len(bars) - hmax - 1):
             b = bars[i]
-            if b["c"] < min_price or (b["v"] or 0) < min_volume:
+            if not bottom.liquid_at(bars, i, min_price, min_volume):
                 continue
             f = ch.features(i)
             if f is None:
@@ -345,7 +345,7 @@ def stage_records(charts, prof, horizons=STAGE_HORIZONS, min_price=5.0, min_volu
         ch = bottom.Chart(bars, prof)
         for i in range(len(bars) - hmax - 1):
             b = bars[i]
-            if b["c"] < min_price or (b["v"] or 0) < min_volume:
+            if not bottom.liquid_at(bars, i, min_price, min_volume):
                 continue
             f = ch.features(i)
             if not bottom.matches(f, prof):
@@ -514,4 +514,103 @@ def cmd_stage(a):
           % (rk["train|overlap_pct"], rk["test|overlap_pct"], time.time() - t0))
     if not a.no_write:
         print("Wrote %s." % a.out)
+    return 0
+
+
+# ---------------------------------------------------------------- stability of the alternative order
+
+def _week_firsts(recs):
+    by_day = {}
+    for r in recs:
+        by_day.setdefault(r["date"], []).append(r)
+    days, seen = [], set()
+    for d in sorted(by_day):
+        wk = d.isocalendar()[:2]
+        if wk not in seen:
+            seen.add(wk)
+            days.append(d)
+    return by_day, days
+
+
+def stability(recs, spy_bars=None, tops=(5, 10, 20), horizons=STAGE_HORIZONS, cost=0.2):
+    """The two orders (R:R to the nearest support; distance to the nearest support in ATR) and every match,
+    week by week, split by year, by top size and by market regime (SPY above / below its 200-day average on
+    the signal day). Nothing here is tuned: the keys are the ones already in the scanner."""
+    inf = float("inf")
+    keys = {
+        "rr_nearest": lambda r: (-r["signals"], -(r["rr_new"] if r["rr_new"] is not None else -inf), -r["dv"],
+                                 r["sym"]),
+        "near_support_atr": lambda r: (-r["signals"], (r["risk_sup"] / r["atr"]) if (
+            r["risk_sup"] is not None and r["atr"]) else inf, -r["dv"], r["sym"])}
+    regime = {}
+    if spy_bars:
+        closes = [b["c"] for b in spy_bars]
+        for k, b in enumerate(spy_bars):
+            if k >= 199:
+                regime[b["date"]] = "bull" if b["c"] > sum(closes[k - 199:k + 1]) / 200.0 else "bear"
+    by_day, days = _week_firsts(recs)
+    picks = {}                                   # (group, key, top) -> [records]
+    for d in days:
+        day = by_day[d]
+        groups = ["all", "year %d" % d.year, "regime %s" % regime.get(d, "n/a")]
+        for top in tops:
+            for kn, kf in keys.items():
+                chosen = sorted(day, key=kf)[:top]
+                for g in groups:
+                    picks.setdefault((g, kn, top), []).extend(chosen)
+        for g in groups:
+            picks.setdefault((g, "every_match", 0), []).extend(day)
+    out = {}
+    for (g, kn, top), sel in picks.items():
+        out["%s|%s|%d" % (g, kn, top)] = {str(h): _stats(sel, h, cost) for h in horizons}
+    return out
+
+
+def cmd_stability(a):
+    t0 = time.time()
+    now = scan.parse_now(a.now)
+    prof = bottom.load_profile(a.profile)
+    last = scan.last_complete_session(now)
+    cache = None if a.no_cache else scan.Cache(a.cache_dir, last.isoformat())
+    if a.daily_offline:
+        data, _ = scan.load_offline(a.daily_offline)
+        symbols = sorted(data)
+    else:
+        symbols = scan.read_symbols(a)
+        if "SPY" not in symbols:
+            symbols = symbols + ["SPY"]
+        data, _, _ = bottom.bd.fetch_charts_parallel(symbols, a.range, cache, a.workers, a, "v8 " + a.range)
+    charts, spy = {}, None
+    exclude = set(scan.symbols_from_file(a.exclude)) if a.exclude else set()
+    for s in symbols:
+        if s not in data:
+            continue
+        try:
+            bars = scan.daily_bars(data[s], now)
+        except scan.ScanError:
+            continue
+        if s == "SPY":
+            spy = bars
+        elif s not in exclude:
+            charts[s] = bars
+    recs = stage_records(charts, prof, STAGE_HORIZONS, a.min_price, a.min_volume)
+    res = stability(recs, spy)
+    doc = {"created_by": "trader-scanner", "mode": "bottom-stability", "charts": len(charts), "signals": len(recs),
+           "min_volume": a.min_volume, "excluded": len(exclude), "results": res}
+    if not a.no_write:
+        scan.write_json(a.out, json.loads(json.dumps(doc, default=str)))
+    print("BOTTOM_REVERSAL order stability: %d charts (%d excluded), %s signals, R4 avg volume >= %s, 0.2 %% cost."
+          % (len(charts), len(exclude), "{:,}".format(len(recs)), "{:,}".format(a.min_volume)))
+    cell = lambda s: "-" if not s else "n %5d mean %6.2f%% med %6.2f%% PF %4.2f MAE %6.1f%% fail %4.1f%%" % (
+        s["n"], s["mean_pct"], s["median_pct"], s["profit_factor"] or 0, s["mae_mean_pct"], s["failed_bottom_pct"])
+    groups = sorted({k.split("|")[0] for k in res}, key=lambda g: (not g.startswith("all"), g))
+    for g in groups:
+        for h in ("60", "105"):
+            print("\n%s, %s sessions:" % (g, h))
+            for kn, top in [("every_match", 0)] + [(k, t) for t in (5, 10, 20) for k in ("rr_nearest",
+                                                                                          "near_support_atr")]:
+                v = res.get("%s|%s|%d" % (g, kn, top))
+                if v:
+                    print("  %-17s top %2s %s" % (kn, top or "-", cell(v[h])))
+    print("\n(%.0f s)" % (time.time() - t0))
     return 0

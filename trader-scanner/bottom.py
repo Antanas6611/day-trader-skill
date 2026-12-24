@@ -20,7 +20,8 @@ The rule (profile "trial"; every number is a key of BOTTOM_PROFILE, overridable 
                    c) monthly_rsi      last complete month's RSI 14 (monthly closes) under 30, and this month's
                                        (month to date, last close) above it
                    d) daily_ma20_ma50  daily MA20 above MA50
-  R4 liquidity     the scan's floors: $5 and 1,000,000 shares (the last session)
+  R4 liquidity     the scan's floors: $5 (last complete close) and 1,000,000 shares (the average volume of
+                   the last 20 complete sessions)
   R5 levels        weekly pivots (pivot_weeks on each side, only once confirmed), pivot highs and lows within
                    cluster_pct of each other merged into one level. Targets: the levels above the close, nearest
                    first. Thesis invalidation: the base low (a close under it ends the idea).
@@ -176,6 +177,37 @@ def _rsi_step(state, prev_close, close, n):
     ag = (ag * (n - 1) + max(0.0, close - prev_close)) / n
     al = (al * (n - 1) + max(0.0, prev_close - close)) / n
     return 100 - 100 / (1 + ag / al) if al else 100.0
+
+
+LIQ_SESSIONS = 20      # R4: the average volume of the last 20 COMPLETE sessions (approved 2026-12-24)
+
+
+def avg_volume(bars, i, n=LIQ_SESSIONS, _cache={}):
+    """Mean volume of bars i-n+1..i (complete bars only); None with fewer than n bars. A missing volume counts 0."""
+    if i + 1 < n:
+        return None
+    key = id(bars)
+    pre = _cache.get(key)
+    if pre is None or pre[0] is not bars:
+        acc, run = [0.0], 0.0
+        for b in bars:
+            run += b["v"] or 0
+            acc.append(run)
+        pre = (bars, acc)
+        _cache.clear()
+        _cache[key] = pre
+    acc = pre[1]
+    return (acc[i + 1] - acc[i + 1 - n]) / n
+
+
+def liquid_at(bars, i, min_price, min_volume):
+    """R4 at session i: close >= min_price and the 20-session average volume >= min_volume."""
+    if bars[i]["c"] < min_price:
+        return False
+    if min_volume <= 0:
+        return True
+    v = avg_volume(bars, i)
+    return v is not None and v >= min_volume
 
 
 class Chart(object):
@@ -658,7 +690,10 @@ def add_stage(row, ch, f, bars):
     return row
 
 
-def rank(rows, key_name="rr_nearest"):
+RANK_KEYS = ("rr_nearest", "near_support_atr")
+
+
+def _rank_key(key_name):
     def key(r):
         fu = r.get("fundamentals") or {}
         ok = fu.get("status") == "ok"
@@ -672,8 +707,19 @@ def rank(rows, key_name="rr_nearest"):
             rr = st_.get("rr_rank")
             rr = rr if rr is not None else -math.inf
         return (-len(r["signals"]), flags if ok else 0, missing, -rr, -r["dollar_volume"], r["symbol"])
+    return key
+
+
+def rank(rows, key_name="rr_nearest"):
+    """The main order (rank) and the other one (rank_alt), over the same rows; nothing is dropped.
+    rr_nearest: R:R to the nearest support (approved); near_support_atr: the distance to the nearest support
+    in ATR, smallest first (approved as the alternative order, 2026-12-24)."""
     # with no fundamentals for anyone, the fundamentals keys are equal for all and drop out
-    rows.sort(key=key)
+    alt_name = [k for k in RANK_KEYS if k != key_name][0]
+    pool = [r for r in rows if r.get("pm_status") != "invalidated" and not r.get("deal_blocked")]
+    for k, r in enumerate(sorted(pool, key=_rank_key(alt_name)), 1):
+        r["rank_alt"] = k
+    rows.sort(key=_rank_key(key_name))
     keep = [r for r in rows if r.get("pm_status") != "invalidated" and not r.get("deal_blocked")]
     out = [r for r in rows if r.get("pm_status") == "invalidated" and not r.get("deal_blocked")]
     for k, r in enumerate(keep, 1):
@@ -815,7 +861,7 @@ def deal_table(rows, plain=False):
 
 
 def table(rows, plain=False):
-    hdr = ["#", "Ticker", "Class", "Close", "Drawdown (with div.)", "Base low (weeks ago; close above it)", "Signs", "Targets",
+    hdr = ["#", "Alt #", "Ticker", "Class", "Close", "Drawdown (with div.)", "Base low (weeks ago; close above it)", "Signs", "Targets",
            "Invalidation", "R:R", "Pre-market", "Fundamentals"]
     body = []
     for r in rows:
@@ -833,7 +879,8 @@ def table(rows, plain=False):
             dd += " (-%.1f%%)" % dc["drawdown_total_return_pct"]
         elif dc is None and "dividend_check" in r:
             dd += " (div. n/a)"
-        body.append((r.get("rank") or "-", scan.ticker_link(r["symbol"]), r.get("security_class", "n/a"),
+        body.append((r.get("rank") or "-", r.get("rank_alt") or "-", scan.ticker_link(r["symbol"]),
+                     r.get("security_class", "n/a"),
                      scan.money(r["close"]), dd, "%s (%.1f; close %+.0f%%)" % (
                          scan._p(r["base_low"]), r["weeks_since_low"], r.get("above_base_low_pct") or 0),
                      "%d: %s" % (len(r["signals"]), ", ".join(SIGNAL_LABEL[s] for s in r["signals"])), tg,
@@ -859,6 +906,12 @@ def run_av(rows, a, today):
                      progress=lambda m: scan.progress(a, m))
     res.update(av.coverage(store, [r["symbol"] for r in rows], today, refresh), status="ok")
     return res
+
+
+def _flow(a):
+    import flow_data
+    import flow_research
+    return flow_research.cmd_flow(a, scan, sys.modules[__name__], flow_data)
 
 
 def cmd_av(a):
@@ -970,13 +1023,11 @@ def cmd_bottom(a):
             c1["old_close"] += 1
             continue
         price = closes[-1][1]                         # R4 is the last COMPLETE session, never a live tick
-        live = session_now(meta, now, last)
-        vol = None if live else meta.get("regularMarketVolume")   # during a session it is today's part-volume
-        if price < a.min_price or (a.min_volume > 0 and vol is not None and vol < a.min_volume):
+        if price < a.min_price:
             c1["illiquid"] += 1
             continue
-        if a.min_volume > 0 and vol is None:
-            c1["volume_from_bars"] += 1                # checked on the completed v8 bar in stage 2
+        if a.min_volume > 0:
+            c1["volume_from_bars"] += 1                # the 20-session average volume is read from the v8 bars
         liquid.append(sym)
     # stage 2: the v8 daily chart (10 years) of every liquid chart
     if a.daily_offline:
@@ -999,9 +1050,8 @@ def cmd_bottom(a):
         if not bars or bars[-1]["date"] != last:
             reasons["old_close"] = reasons.get("old_close", 0) + 1
             continue
-        lb = bars[-1]
-        if lb["c"] < a.min_price or (a.min_volume > 0 and (lb["v"] or 0) < a.min_volume):
-            reasons["illiquid_last_bar"] = reasons.get("illiquid_last_bar", 0) + 1
+        if not liquid_at(bars, len(bars) - 1, a.min_price, a.min_volume):
+            reasons["illiquid_20d"] = reasons.get("illiquid_20d", 0) + 1
             continue
         ch = Chart(bars, prof)
         f = ch.features(len(bars) - 1)
@@ -1077,14 +1127,15 @@ def cmd_bottom(a):
           % (prof["hold_sessions"], local.strftime("%a %Y-%m-%d %H:%M"), prof["name"],
              scan._n(prof["drawdown"]["min_pct"]), scan._n(prof["stabilization"]["weeks"]),
              int(prof["signals"]["min_count"]), last))
-    print("Stage 1: fetched %s of %s; %s liquid ($%s / %s shares)%s." % (
+    print("Stage 1: fetched %s of %s; %s at or above $%s (the %s-share average volume is checked on the "
+          "daily bars)%s." % (
         "{:,}".format(c1["fetched"]), "{:,}".format(len(symbols)), "{:,}".format(len(liquid)),
         scan._n(a.min_price), "{:,}".format(a.min_volume),
         (", %d with no close from %s" % (c1["old_close"], last)) if c1["old_close"] else ""))
     if c1["volume_from_bars"]:
-        print("Session running: Yahoo's volume is today's so far, so the volume floor of %s charts is checked on the "
-              "last COMPLETE daily bar (%s) in stage 2; the live price and volume are shown apart." % (
-                  "{:,}".format(c1["volume_from_bars"]), last))
+        print("R4 volume: the average of the last %d complete sessions (to %s), read from the v8 bars of the %s "
+              "charts at or above $%s; a live session's price and volume are shown apart." % (
+                  LIQ_SESSIONS, last, "{:,}".format(c1["volume_from_bars"]), scan._n(a.min_price)))
     print("Stage 2: %s charts checked%s%s; %d matched." % (
         "{:,}".format(len(liquid) - len(stopped)), (" (%d failed)" % nfail2) if nfail2 else "",
         (" (%s)" % ", ".join("%d %s" % (v, k.replace("_", " ")) for k, v in sorted(reasons.items()))) if reasons
@@ -1111,6 +1162,10 @@ def cmd_bottom(a):
         print("\n".join(table(hits[:a.show], a.plain)))
         print("Stage, upside, risk and valuation (shown, never a filter; the order above is unchanged):")
         print("\n".join(stage_table(hits[:a.show], a.plain)))
+        alt = sorted(hits, key=lambda r: r.get("rank_alt") or 10 ** 9)[:a.show]
+        print("Alternative order (the distance to the nearest support in ATR, smallest first; the same %d charts):"
+              % len(hits))
+        print("\n".join(table(alt, a.plain)))
         if len(hits) > a.show:
             print("  ... and %d more in %s (--show N for more)." % (len(hits) - a.show, a.out))
     else:
@@ -1187,7 +1242,7 @@ def history(charts, prof, horizons=HORIZONS, split=None, min_price=5.0, min_volu
             if end and b["date"] > end:
                 break
             f = ch.features(i)
-            liquid = b["c"] >= min_price and (b["v"] or 0) >= min_volume
+            liquid = liquid_at(bars, i, min_price, min_volume)
             if f is None or not liquid:
                 prev_on = {}
                 continue
@@ -1325,6 +1380,8 @@ def cmd_report(a):
             lines += table(hits)
             lines += ["", "Stage, upside, risk and valuation (shown, never a filter):", ""]
             lines += stage_table(hits)
+            lines += ["", "Alternative order (distance to the nearest support in ATR):", ""]
+            lines += table(sorted(hits, key=lambda r: r.get("rank_alt") or 10 ** 9)[:10])
             if doc.get("deals"):
                 lines += ["", "Pending deals, listed apart (the deal price caps the upside):", ""]
                 lines += deal_table(doc["deals"])
@@ -1367,6 +1424,19 @@ def add_parsers(sub, common, swing_common):
     p.set_defaults(out="trader/bottom-research.json", range="10y")
     p.add_argument("--horizons", default="5,20,60,105")
     p.add_argument("--split", default=DEFAULT_SPLIT)
+    p = sub.add_parser("bottom-stability", help="BOTTOM_REVERSAL: the two orders by year, top size and regime")
+    common(p, 5.0, 1000000)
+    swing_common(p)
+    p.set_defaults(out="trader/bottom-stability.json", range="10y")
+    p.add_argument("--workers", type=int, default=bd.WORKERS)
+    p.add_argument("--exclude", metavar="FILE", help="symbols to leave out (e.g. the ones the order was built on)")
+    p = sub.add_parser("flow-research", help="research: accumulation / distribution indicators and FINRA short "
+                                             "volume and dark-pool (ATS) share vs the next 20-105 sessions")
+    common(p, 5.0, 1000000)
+    swing_common(p)
+    p.set_defaults(out="trader/flow-research.json")
+    p.add_argument("--workers", type=int, default=bd.WORKERS)
+    p.add_argument("--finra-dir", default="trader/cache/finra")
     p = sub.add_parser("bottom-av", help="BOTTOM_REVERSAL: today's Alpha Vantage share for the candidates of "
                                          "trader/bottom.json (daily limit, store kept across days)")
     p.add_argument("--bottom", default="trader/bottom.json")
@@ -1397,4 +1467,5 @@ def add_parsers(sub, common, swing_common):
     import bottom_research as br
     br.scan, br.bottom = scan, sys.modules[__name__]
     return {"bottom": cmd_bottom, "bottom-history": cmd_history, "report": cmd_report,
-            "bottom-research": br.cmd_research, "bottom-stage": br.cmd_stage, "bottom-av": cmd_av}
+            "bottom-research": br.cmd_research, "bottom-stage": br.cmd_stage, "bottom-av": cmd_av, "bottom-stability": br.cmd_stability,
+            "flow-research": lambda a_: _flow(a_)}
