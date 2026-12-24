@@ -8,13 +8,16 @@ description: >-
   reclaimed the 20-day average, oversold, oversold bounce), a live
   pre-market gap scan from 4:00 AM ET (price, gap %, activity) and an
   intraday opening-range breakout scan on 5-minute bars, then writes
-  trader/watchlist.json for trader-news and trader-entry. Free Yahoo data,
+  trader/watchlist.json for trader-news and trader-entry. A separate swing
+  mode finds 2 to 5 day long setups on daily bars across the whole universe,
+  then reads their pre-market, and writes trader/swing.json. Free Yahoo data,
   bar by bar. Use when the user says "scan the market", "find me setups",
   "what is breaking out", "opening range breakouts", "scan for bull flags",
   "oversold stocks", "pre-market scan", "pre-market gappers", "gap up",
-  "pre-market movers", "build my watchlist", "what should I
+  "pre-market movers", "swing scan", "swing trades", "2 to 5 day setups",
+  "build my watchlist", "what should I
   look at today", or at the start of a trading day before /trader-news.
-argument-hint: "[universe | daily | premarket | orb] [--at HH:MM]"
+argument-hint: "[universe | daily | premarket | orb | swing | swing-history] [--at HH:MM]"
 ---
 
 # trader-scanner
@@ -36,6 +39,9 @@ python3 "${CLAUDE_SKILL_DIR}/scan.py" premarket                      # 4:05 to 9
 python3 "${CLAUDE_SKILL_DIR}/scan.py" orb                            # after 9:50 AM ET -> trader/watchlist.json
 python3 "${CLAUDE_SKILL_DIR}/scan.py" orb --at 10:15                 # cut the clock at 10:15 AM ET
 python3 "${CLAUDE_SKILL_DIR}/scan.py" orb --watchlist trader/watchlist.json --json
+python3 "${CLAUDE_SKILL_DIR}/scan.py" swing                          # 2 to 5 day swing, any time -> trader/swing.json
+python3 "${CLAUDE_SKILL_DIR}/scan.py" swing --profile my.json --earnings earnings.json
+python3 "${CLAUDE_SKILL_DIR}/scan.py" swing-history --limit 500      # walk-forward check -> trader/swing-history.json
 ```
 
 Flags: `--min-price 5` and `--min-volume` (daily 1,000,000, orb 0),
@@ -52,6 +58,9 @@ reason is one plain line).
 | `trader/universe.txt` | written by `universe`: one `SYMBOL\|Name` a line, read by `daily` and `orb` |
 | `trader/watchlist.json` | written by `daily` and `orb`: `mode`, `as_of`, `universe`, `scanned`, `failed`, `hits[]`. trader-news and trader-entry read `hits[].symbol` |
 | `trader/config.json` | read by `orb`: `no_entries_after` (default 15:30) |
+| `trader/swing.json` | written by `swing` only, never `trader/watchlist.json`: `hits[]` (with `level` = the trigger) and `invalidated[]` |
+| `trader/swing-history.json` | written by `swing-history`: counts of which level came first |
+| `trader/cache/` | swing's daily data, one file per request, keyed by the last complete session |
 
 ## The universe
 
@@ -168,6 +177,114 @@ The fixture `tests/fixtures/trader-scanner/premarket-spark-live-2026-11-05-04521
 holds 20 real charts fetched at 4:52 AM ET on Nov 5 2026. AAPL closed $349.51
 on Nov 4 and printed $350.58 at 4:51 AM (+0.31 %). F's last print was at 4:15
 (stale). SPY is out (an ETF).
+
+## The swing scan (2 to 5 trading days, long only)
+
+`swing` looks for setups on DAILY bars first, then reads the pre-market of
+the charts that matched. It is separate from `premarket`: no gap is needed,
+a small or negative gap never drops a chart, and there is no top-40 cut.
+
+1. **Stage 1, every symbol of `trader/universe.txt`**: spark daily closes
+   (1 year, 20 a request, about 295 requests). Liquidity as in `daily`
+   (`--min-price 5`, `--min-volume 1,000,000` on the last session). The last
+   bar must be the last COMPLETE session (yesterday before 4:00 PM, today
+   after the close): today's bar is never read as a close, and a chart whose
+   last bar is older is counted as "no close from ...".
+2. **Stage 2, every candidate** (`--max-confirm 0`, the default): the v8
+   daily chart, one request each, with real open, high, low, close and
+   volume. The same setups run again on its closes, then ATR, the daily
+   extension check, the trigger and invalidation levels and the volume ratio.
+   A bar with a close but no high or low makes the chart fail: nothing is
+   filled in. If Yahoo keeps answering 429, it waits once (60 s), then stops
+   and prints PARTIAL with the count left.
+3. **Stage 3, the confirmed charts only, 4:05 to 9:30 AM ET**: today's
+   pre-market prints (spark with pre and post, 20 a request) and a state for
+   each. Outside that window the state is `not_checked` and the scan still runs.
+
+The daily data is cached in `trader/cache/` by the last complete session, so
+a second run the same morning reads stage 1 and 2 from disk and only
+stage 3 goes to the network. `--no-cache` turns it off.
+
+### The profile (every value can be changed)
+
+The built-in profile is called `trial`: the values proposed on Dec 24 2026, a
+starting point to test, not strategy rules. `--profile FILE` replaces any key
+(JSON, the same shape as `SWING_PROFILE` in scan.py). The profile used is
+written into the output.
+
+| key | trial | rule |
+| --- | --- | --- |
+| `trend.above_ma50` (A1) | true | the last close above its 50-day average |
+| `trend.ma20_rising_days` (A2) | 5 | the 20-day average above its value 5 sessions ago |
+| `breakout_20d` (B1) | | the existing rule: the close above every close of the 20 before it |
+| `near_high_20d.max_below_pct` (B2) | 3.0, above MA20 | at most 3 % under the 20-day closing high, not above it |
+| `bull_flag.run_pct / range_pct` (B3) | 10 / 5, above MA20 | the existing flag, plus a close above the 20-day average |
+| `reclaim_ma20.require_trend` (B4) | true | the existing reclaim, only when A holds |
+| `pullback_ma20` (B5) | 2.0 %, RSI 40 to 55, trend | within 2 % of the 20-day average, RSI 14 from 40 to 55, A holds |
+| `oversold_bounce.above_ma50` (B6) | true | the existing bounce, only above the 50-day average |
+| `oversold` | context only | RSI under 30 is shown as context, never a setup |
+| `confirm.max_ext_atr` (C2) | 3.0 | out when (close - MA20) / ATR 14 is above 3 |
+| `confirm.volume_avg_days` (C3) | 20 | volume ratio = last volume / the 20 before it. Shown, never a filter |
+| `premarket.extended_pct` (D1) | 5.0 | |
+| `premarket.weak_pct` (D2) | 2.0 | |
+| `levels.trigger_lookback` | flag 5, near high 20, others 1 | trigger = the highest high of that many sessions |
+| `levels.invalidation_lookback` | 5 | invalidation = the lowest low of 5 sessions |
+| `levels.priority` | flag, breakout, near high, pullback, reclaim, bounce | the setup that sets the levels when several match |
+| `hold_days` | 5 | the earnings window and the longest history horizon |
+
+Each setup also takes `enabled` and `require_trend`.
+
+### Pre-market states (all shown)
+
+| state | when |
+| --- | --- |
+| `confirming` | above yesterday's close, under the extended line |
+| `flat` | from minus `weak_pct` to 0 % |
+| `weak` | below minus `weak_pct`, still above the invalidation level |
+| `extended` | at or above `extended_pct` |
+| `invalidated` | the pre-market price is under the invalidation level. Listed apart, in `invalidated[]` |
+| `no_data` | no pre-market print yet |
+| `not_checked` | outside 4:05 to 9:30 AM, or offline without `--pm-offline` |
+
+Pre-market volume stays n/a (Yahoo reports 0).
+
+### Order, earnings, output
+
+Order, no score: most setups first, then the smallest distance from the last
+close up to the trigger, then the most dollars traded, then the ticker. The
+volume ratio is printed and never used.
+
+`--earnings FILE` is optional: `{"TSLA": "2026-11-10"}` or FMP
+earnings-calendar rows `[{"symbol": ..., "date": ...}]`. Each hit says
+`in_window` (a date in the next `hold_days` sessions), `none_in_window`,
+`unknown` (not in the file) or `not_checked` (no file). An unreadable date
+is left out, never guessed.
+
+`trader/swing.json` has `mode: "swing"`, `last_session`, the profile, counts,
+`hits[]` and `invalidated[]`. Each hit carries `level` (= `trigger_level`), so
+`entry.py watchlist --watchlist trader/swing.json --setup level` reads it.
+trader-news takes the tickers: `/trader-news TICKER`.
+
+### The history check
+
+`swing-history` runs the stage 1 and 2 rule walk-forward on v8 daily bars
+(1 year by default): for each session D, only the bars up to D decide the
+setup and the levels, and the next bars are read only to see which level
+they reach first, within 2, 3 and 5 sessions (`--horizons`). An open at or
+past a level settles that day; both levels inside one bar otherwise is
+`ambiguous`. It prints counts and shares of trigger first, invalidation
+first, ambiguous and neither, for all setups and per setup. No returns, no
+P&L. There is no free pre-market history, so stage 3 is not replayed.
+
+### Limits
+
+- The rest of the pack is built for the day trade: trader-exit,
+  trader-timemachine and trader-risk keep their flat-by 15:55 rule and are
+  not changed. A swing hit is a list entry, not a plan they can hold overnight.
+- Yahoo is free, unofficial and can lag; daily bars are unadjusted closes as
+  Yahoo sends them.
+- Stage 2 is one request a chart: on a broad day it takes minutes, the cache
+  makes the second run fast.
 
 ## The opening-range breakout scan (during the session)
 

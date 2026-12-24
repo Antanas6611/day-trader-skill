@@ -7,6 +7,8 @@
     python3 scan.py orb                               # after 9:50 AM ET: opening-range breakouts so far
     python3 scan.py orb --at 10:15 --or-minutes 15    # cut the clock at 10:15 AM ET
     python3 scan.py orb --offline wall5m.json.gz --now "2026-10-19 10:15" --min-price 0
+    python3 scan.py swing                             # 2 to 5 day long swing setups -> trader/swing.json
+    python3 scan.py swing-history --limit 500         # walk-forward check of the swing rule
 
 universe  Downloads Nasdaq Trader's symbol directories (nasdaqlisted.txt and
           otherlisted.txt) and keeps US-listed common stocks, ordinary shares
@@ -62,6 +64,14 @@ orb       Opening-range breakouts, 5-minute bars. The range is the first
           so when it stops short. A chart is usable only when every 5-minute
           bar from 9:30 to the cutoff is there (a missing bar is a halt or no
           trades). Floors: --min-price 5 (last close), --min-volume 0.
+
+swing     2 to 5 trading-day long setups, three stages (see the swing section
+          and SKILL.md): every symbol's daily closes (spark), every candidate's
+          v8 daily OHLCV, then the confirmed charts' pre-market state. All
+          values come from a profile (--profile FILE over the trial profile).
+          Writes trader/swing.json, never trader/watchlist.json.
+swing-history  The same rule walk-forward on past daily bars: which level,
+          trigger or invalidation, the next 2, 3 and 5 sessions reach first.
 
 Bars: null closes are dropped, a bar off the 5-minute grid (the live tick,
 like 10:49:45) is dropped, and a bar counts only once it is complete
@@ -971,6 +981,499 @@ def read_pm_volumes(path):
     return out
 
 
+# ---------------------------------------------------------------- swing (2 to 5 trading days, long only)
+#
+# Three stages, every rule below is code, every number comes from the profile:
+#   1. every symbol: spark daily closes -> liquidity, trend (A) and swing setups on closes (B)
+#   2. every stage-1 candidate: the v8 daily chart (open, high, low, close, volume) -> the same
+#      setups on its closes, ATR, the daily extension check (C2), trigger and invalidation levels,
+#      the volume ratio (information only, never a filter)
+#   3. the confirmed charts only: today's pre-market prints -> a pre-market state (D) for each.
+#      Nothing is dropped for a small or negative gap; "invalidated" is listed apart.
+# The trial profile below is a starting point to test, not a strategy. --profile FILE overrides any key.
+
+SWING_PROFILE = {
+    "name": "trial",
+    "note": "Trial profile: the values proposed on 2026-12-24, to be tested, not final strategy rules.",
+    "trend": {                      # A: the trend filter, used by the setups that say require_trend
+        "above_ma50": True,         # A1: the last close above its 50-day average
+        "ma20_rising_days": 5,      # A2: the 20-day average above its value this many sessions ago (0 = off)
+    },
+    "setups": {
+        "breakout_20d": {"enabled": True, "require_trend": False},                    # B1: the existing rule
+        "near_high_20d": {"enabled": True, "require_trend": False,                    # B2
+                          "max_below_pct": 3.0, "above_ma20": True},
+        "bull_flag": {"enabled": True, "require_trend": False,                        # B3
+                      "run_pct": 10.0, "range_pct": 5.0, "above_ma20": True},
+        "reclaim_ma20": {"enabled": True, "require_trend": True},                     # B4
+        "pullback_ma20": {"enabled": True, "require_trend": True,                     # B5
+                          "max_dist_pct": 2.0, "rsi_min": 40.0, "rsi_max": 55.0},
+        "oversold_bounce": {"enabled": True, "require_trend": False, "above_ma50": True},  # B6
+    },
+    "confirm": {
+        "max_ext_atr": 3.0,         # C2: out when (close - MA20) / ATR is above this (null = off)
+        "atr_days": 14,             # ATR: the plain average of the last N true ranges
+        "volume_avg_days": 20,      # C3: last volume / the average of the N sessions before it (info only)
+    },
+    "levels": {
+        "priority": ["bull_flag", "breakout_20d", "near_high_20d", "pullback_ma20", "reclaim_ma20",
+                     "oversold_bounce"],                 # the setup that sets the levels when several match
+        "trigger_lookback": {"breakout_20d": 1, "near_high_20d": 20, "bull_flag": 5, "reclaim_ma20": 1,
+                             "pullback_ma20": 1, "oversold_bounce": 1},   # trigger = highest high of N sessions
+        "invalidation_lookback": 5,                      # invalidation = lowest low of N sessions
+    },
+    "premarket": {
+        "extended_pct": 5.0,        # D1: gap at or above this = extended
+        "weak_pct": 2.0,            # D2: gap below minus this = weak
+    },
+    "hold_days": 5,                 # the longest hold the earnings window and the history look at
+}
+SWING_SETUPS = [
+    ("breakout_20d", "20-day closing-high breakout"),
+    ("near_high_20d", "just under the 20-day closing high"),
+    ("bull_flag", "bull flag"),
+    ("reclaim_ma20", "reclaimed the 20-day average, in trend"),
+    ("pullback_ma20", "pullback to the 20-day average, in trend"),
+    ("oversold_bounce", "oversold bounce"),
+]
+SWING_LABEL = dict(SWING_SETUPS)
+SWING_PM_STATES = [
+    ("confirming", "up from yesterday's close, under the extended line"),
+    ("flat", "flat to slightly down"),
+    ("weak", "down more than the weak line, above invalidation"),
+    ("extended", "gapped up to or past the extended line"),
+    ("invalidated", "pre-market price under the invalidation level"),
+    ("no_data", "no pre-market print yet"),
+    ("not_checked", "pre-market not checked (outside 4:05 to 9:30 AM ET, or no pre-market data given)"),
+]
+SWING_RANK_RULE = ("most setups first, then the smallest distance from the last close up to the trigger, "
+                   "then the most dollars traded, then the ticker")
+SWING_CACHE = "trader/cache"
+
+
+def _merge(base, over):
+    out = dict(base)
+    for k, v in (over or {}).items():
+        out[k] = _merge(base[k], v) if isinstance(v, dict) and isinstance(base.get(k), dict) else v
+    return out
+
+
+def load_profile(path=None):
+    """The trial profile, with any key a JSON file gives replaced. Unknown setups are refused."""
+    if not path:
+        return json.loads(json.dumps(SWING_PROFILE))
+    if not os.path.exists(path):
+        raise ScanError("no profile at %s" % path)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            over = json.load(fh)
+    except ValueError as e:
+        raise ScanError("%s is not valid JSON: %s" % (path, e))
+    if not isinstance(over, dict):
+        raise ScanError("%s: a profile is a JSON object" % path)
+    bad = set((over.get("setups") or {})) - set(SWING_LABEL)
+    if bad:
+        raise ScanError("%s: unknown setup %s (known: %s)" % (path, ", ".join(sorted(bad)), ", ".join(SWING_LABEL)))
+    prof = _merge(SWING_PROFILE, over)
+    prof.setdefault("name", os.path.basename(path))
+    return prof
+
+
+def swing_min_bars(prof):
+    return max(51, 21 + int(prof["trend"].get("ma20_rising_days") or 0), 17)
+
+
+def _avg(xs):
+    return sum(xs) / float(len(xs))
+
+
+def swing_setups(closes, prof):
+    """closes (oldest first, at least swing_min_bars) -> (tags, numbers, context). Closes only,
+    so stage 1 (spark) and stage 2 (v8) run the very same rule."""
+    c = closes
+    last = c[-1]
+    ma20 = _avg(c[-20:])
+    ma20_prev = _avg(c[-21:-1])
+    ma50 = _avg(c[-50:])
+    d = int(prof["trend"].get("ma20_rising_days") or 0)
+    ma20_then = _avg(c[-20 - d:len(c) - d]) if d else None
+    hi20 = max(c[-21:-1])
+    r = rsi(c)
+    r_prev = rsi(c[:-1])
+    above_ma50 = last > ma50
+    rising = (ma20 > ma20_then) if d else None
+    trend_ok = (above_ma50 or not prof["trend"].get("above_ma50")) and (rising is not False)
+    st = prof["setups"]
+    tags = []
+
+    def on(key):
+        cfg = st.get(key) or {}
+        return cfg.get("enabled", True) and (trend_ok or not cfg.get("require_trend"))
+    if on("breakout_20d") and last > hi20:
+        tags.append("breakout_20d")
+    cfg = st["near_high_20d"]
+    if (on("near_high_20d") and last <= hi20 and (1 - last / hi20) * 100 <= cfg["max_below_pct"]
+            and (last > ma20 or not cfg.get("above_ma20"))):
+        tags.append("near_high_20d")
+    cfg = st["bull_flag"]
+    run = c[-6] / c[-16] - 1
+    rng5 = (max(c[-5:]) - min(c[-5:])) / last
+    if (on("bull_flag") and run * 100 > cfg["run_pct"] and rng5 * 100 < cfg["range_pct"]
+            and (last > ma20 or not cfg.get("above_ma20"))):
+        tags.append("bull_flag")
+    if on("reclaim_ma20") and c[-2] < ma20_prev and last > ma20:
+        tags.append("reclaim_ma20")
+    cfg = st["pullback_ma20"]
+    dist = (last / ma20 - 1) * 100
+    if (on("pullback_ma20") and abs(dist) <= cfg["max_dist_pct"] and r is not None
+            and cfg["rsi_min"] <= r <= cfg["rsi_max"]):
+        tags.append("pullback_ma20")
+    cfg = st["oversold_bounce"]
+    if (on("oversold_bounce") and r_prev is not None and r_prev < 30 and last > c[-2]
+            and (above_ma50 or not cfg.get("above_ma50"))):
+        tags.append("oversold_bounce")
+    context = ["oversold"] if r is not None and r < 30 else []
+    nums = {"rsi": r, "ma20": ma20, "ma50": ma50, "high20_close": hi20, "ma20_dist_pct": dist,
+            "above_ma50": above_ma50, "ma20_rising": rising, "trend_ok": trend_ok}
+    return tags, nums, context
+
+
+def last_complete_session(now_utc):
+    """The newest session whose daily bar is complete at the clock (New York time)."""
+    now = to_eastern(now_utc)
+    d = now.date()
+    s = session(d)
+    if s and now.time() >= s[1]:
+        return d
+    return prev_trading_day(d)
+
+
+def swing_stage1(data, symbols, now_utc, min_price, min_volume, prof):
+    """Pure. Spark daily closes -> (candidates [{symbol, setups, ...}], counts)."""
+    expected = last_complete_session(now_utc)
+    need = swing_min_bars(prof)
+    counts = {"requested": len(symbols), "fetched": 0, "illiquid": 0, "short": 0, "old_close": 0,
+              "scanned": 0, "candidates": 0}
+    cands = []
+    for sym in symbols:
+        s = data.get(sym)
+        if not s:
+            continue
+        counts["fetched"] += 1
+        bars = daily_closes(s, now_utc)
+        meta = s.get("meta") or {}
+        price = meta.get("regularMarketPrice")
+        if price is None and bars:
+            price = bars[-1][1]
+        vol = meta.get("regularMarketVolume")
+        if price is None or price < min_price or (min_volume > 0 and (vol is None or vol < min_volume)):
+            counts["illiquid"] += 1
+            continue
+        if len(bars) < need:
+            counts["short"] += 1
+            continue
+        if bars[-1][0] != expected:
+            counts["old_close"] += 1
+            continue
+        counts["scanned"] += 1
+        closes = [c for _, c in bars]
+        tags, nums, context = swing_setups(closes, prof)
+        if tags:
+            cands.append({"symbol": sym, "setups": tags, "close": closes[-1],
+                          "dollar_volume": closes[-1] * (vol or 0)})
+    cands.sort(key=lambda x: (-x["dollar_volume"], x["symbol"]))
+    counts["candidates"] = len(cands)
+    return cands, counts
+
+
+def daily_bars(series, now_utc):
+    """[{date, o, h, l, c, v}] of COMPLETE daily bars (the daily_closes rule), oldest first.
+    A bar with a close but no open, high or low makes the chart unusable: nothing is made up."""
+    now = to_eastern(now_utc)
+    today = now.date()
+    s = session(today)
+    today_done = s is None or now.time() >= s[1]
+    out = {}
+    o, h, l, v = (series.get(k) or [None] * len(series["t"]) for k in ("o", "h", "l", "v"))
+    for i, ts in enumerate(series["t"]):
+        c = series["c"][i]
+        if c is None:
+            continue
+        d = ts_to_eastern(ts).date()
+        if d > today or (d == today and not today_done):
+            continue
+        if o[i] is None or h[i] is None or l[i] is None:
+            raise ScanError("a daily bar of %s has a close but no open, high or low" % d.isoformat())
+        out[d] = {"date": d, "o": float(o[i]), "h": float(h[i]), "l": float(l[i]), "c": float(c),
+                  "v": None if v[i] is None else float(v[i])}
+    return [out[k] for k in sorted(out)]
+
+
+def _floor2(x):
+    return math.floor(x * 100 + 1e-9) / 100.0
+
+
+def _ceil2(x):
+    return math.ceil(x * 100 - 1e-9) / 100.0
+
+
+def swing_levels(bars, prof, min_price=0.0, min_volume=0):
+    """Pure, stage 2 on complete daily bars ending on the session being judged.
+    -> (row, None) or (None, reason). Uses nothing after the last bar."""
+    need = swing_min_bars(prof)
+    if len(bars) < need:
+        return None, "short"
+    last = bars[-1]
+    if last["c"] < min_price or (min_volume > 0 and (last["v"] is None or last["v"] < min_volume)):
+        return None, "illiquid"
+    closes = [b["c"] for b in bars]
+    tags, nums, context = swing_setups(closes, prof)
+    if not tags:
+        return None, "not_confirmed"
+    cf = prof["confirm"]
+    n = int(cf["atr_days"])
+    trs = [max(b["h"] - b["l"], abs(b["h"] - p["c"]), abs(b["l"] - p["c"])) for p, b in zip(bars[-n - 1:-1], bars[-n:])]
+    atr = _avg(trs)
+    ext = (last["c"] - nums["ma20"]) / atr if atr > 0 else None
+    if cf.get("max_ext_atr") is not None and ext is not None and ext > cf["max_ext_atr"]:
+        return None, "extended_daily"
+    lv = prof["levels"]
+    primary = next((k for k in lv["priority"] if k in tags), tags[0])
+    tl = int(lv["trigger_lookback"].get(primary, 1))
+    trigger = _ceil2(max(b["h"] for b in bars[-tl:]))
+    inval = _floor2(min(b["l"] for b in bars[-int(lv["invalidation_lookback"]):]))
+    va = int(cf["volume_avg_days"])
+    prior = [b["v"] for b in bars[-va - 1:-1]]
+    vol_ratio = None
+    if last["v"] is not None and len(prior) == va and all(x is not None for x in prior) and _avg(prior) > 0:
+        vol_ratio = round(last["v"] / _avg(prior), 2)
+    row = {"symbol": None, "setups": tags, "primary": primary, "context": context,
+           "close": round(last["c"], 4), "close_date": last["date"].isoformat(),
+           "level": trigger, "trigger_level": trigger, "trigger_rule": "highest high of the last %d session%s"
+           % (tl, "" if tl == 1 else "s"),
+           "invalidation_level": inval, "invalidation_rule": "lowest low of the last %d sessions"
+           % int(lv["invalidation_lookback"]),
+           "to_trigger_pct": round((trigger / last["c"] - 1) * 100, 2),
+           "to_invalidation_pct": round((inval / last["c"] - 1) * 100, 2),
+           "atr": round(atr, 4), "atr_pct": round(atr / last["c"] * 100, 2),
+           "ext_atr": round(ext, 2) if ext is not None else None,
+           "rsi": round(nums["rsi"], 1) if nums["rsi"] is not None else None,
+           "ma20": round(nums["ma20"], 4), "ma50": round(nums["ma50"], 4),
+           "above_ma50": nums["above_ma50"], "ma20_rising": nums["ma20_rising"],
+           "volume": int(last["v"]) if last["v"] is not None else None, "volume_ratio": vol_ratio,
+           "dollar_volume": round(last["c"] * (last["v"] or 0), 0)}
+    return row, None
+
+
+def swing_pm_state(price, prev_close, inval, prof):
+    """(state, gap %) for a pre-market price against yesterday's close and the invalidation level."""
+    gap = round((price / prev_close - 1) * 100, 6)   # 98 / 100 is -2 %, not -2.0000000004 %
+    pm = prof["premarket"]
+    if price < inval:
+        return "invalidated", gap
+    if gap >= pm["extended_pct"]:
+        return "extended", gap
+    if gap > 0:
+        return "confirming", gap
+    if gap >= -pm["weak_pct"]:
+        return "flat", gap
+    return "weak", gap
+
+
+def swing_premarket(rows, data, day, cutoff, prof):
+    """Stage 3, pure: data = {SYM: series with pre-market bars} or None (not checked)."""
+    for r in rows:
+        r.update({"pm_status": "not_checked", "pm_price": None, "pm_time": None, "pm_age_min": None,
+                  "gap_pct": None, "pm_high": None, "pm_low": None, "pm_above_trigger": None})
+        if data is None:
+            continue
+        s = data.get(r["symbol"])
+        pts = premarket_points(s, day, cutoff) if s else []
+        if not pts:
+            r["pm_status"] = "no_data"
+            continue
+        last_t, last = pts[-1][0], pts[-1][1]
+        state, gap = swing_pm_state(last, r["close"], r["invalidation_level"], prof)
+        r.update({"pm_status": state, "pm_price": round(last, 4), "pm_time": last_t.strftime("%H:%M"),
+                  "pm_age_min": int((cutoff - last_t).total_seconds() // 60), "gap_pct": round(gap, 2),
+                  "pm_high": round(max(p[1] for p in pts), 4), "pm_low": round(min(p[1] for p in pts), 4),
+                  "pm_above_trigger": last > r["trigger_level"]})
+    return rows
+
+
+def rank_swing(rows):
+    """The simple, stated order (SWING_RANK_RULE). Invalidated rows are split off."""
+    rows.sort(key=lambda r: (-len(r["setups"]), r["to_trigger_pct"], -r["dollar_volume"], r["symbol"]))
+    keep = [r for r in rows if r.get("pm_status") != "invalidated"]
+    out = [r for r in rows if r.get("pm_status") == "invalidated"]
+    for k, r in enumerate(keep, 1):
+        r["rank"] = k
+    return keep, out
+
+
+def read_earnings(path):
+    """{SYM: [date, ...]} from {"TSLA": "2026-11-10"} / {"TSLA": ["..."]} or FMP earnings-calendar
+    rows [{"symbol": "TSLA", "date": "2026-11-10", ...}, ...]."""
+    if not os.path.exists(path):
+        raise ScanError("no file at %s" % path)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            doc = json.load(fh)
+    except ValueError as e:
+        raise ScanError("%s is not valid JSON: %s" % (path, e))
+    out = {}
+
+    def add(sym, d):
+        try:
+            day = datetime.date.fromisoformat(str(d)[:10])
+        except ValueError:
+            return  # an unreadable date is left out, never guessed
+        out.setdefault(str(sym).upper(), set()).add(day)
+
+    def take(item):
+        if isinstance(item, list):
+            for x in item:
+                take(x)
+        elif isinstance(item, dict) and "symbol" in item and "date" in item:
+            add(item["symbol"], item["date"])
+        elif isinstance(item, dict):
+            for k, v in item.items():
+                if isinstance(v, str):
+                    add(k, v)
+                elif isinstance(v, list) and all(isinstance(x, str) for x in v):
+                    for x in v:
+                        add(k, x)
+                else:
+                    take(v)
+    take(doc)
+    return {k: sorted(v) for k, v in out.items()}
+
+
+def next_sessions(d, n):
+    """The n trading days after date d."""
+    out = []
+    while len(out) < n:
+        d += datetime.timedelta(days=1)
+        if trading_day(d)[0]:
+            out.append(d)
+    return out
+
+
+def swing_earnings(rows, earnings, last_session, hold_days):
+    """Marks each row: not_checked (no file), unknown (not in the file), in_window or none_in_window.
+    The window is the hold_days sessions after the last complete session."""
+    window = next_sessions(last_session, hold_days)
+    for r in rows:
+        if earnings is None:
+            r["earnings"], r["earnings_date"] = "not_checked", None
+            continue
+        dates = earnings.get(r["symbol"])
+        if not dates:
+            r["earnings"], r["earnings_date"] = "unknown", None
+            continue
+        inside = [d for d in dates if window[0] <= d <= window[-1]]
+        r["earnings"] = "in_window" if inside else "none_in_window"
+        r["earnings_date"] = (inside[0] if inside else min(dates, key=lambda d: abs((d - window[0]).days))).isoformat()
+    return window
+
+
+def forward_outcome(trigger, inval, future):
+    """The first of the two levels the next daily bars reach -> (event, day) with event 'trigger',
+    'invalidation', 'ambiguous' (both inside one bar, order unknown) or None (neither).
+    An open at or past a level settles that day's order."""
+    for k, b in enumerate(future, 1):
+        if b["o"] >= trigger:
+            return "trigger", k
+        if b["o"] <= inval:
+            return "invalidation", k
+        up, down = b["h"] >= trigger, b["l"] <= inval
+        if up and down:
+            return "ambiguous", k
+        if up:
+            return "trigger", k
+        if down:
+            return "invalidation", k
+    return None, None
+
+
+def swing_history(charts, prof, horizons=(2, 3, 5), min_price=0.0, min_volume=0, start=None, end=None):
+    """Pure walk-forward check. charts = {SYM: [daily bars]}. For each session D of each chart, the
+    stage-1/2 rule runs on the bars up to D only; the bars after D are used only to see which level
+    comes first. -> (summary, events)."""
+    hmax = max(horizons)
+    events = []
+    for sym in sorted(charts):
+        bars = charts[sym]
+        for i in range(swing_min_bars(prof) - 1, len(bars) - hmax):
+            d = bars[i]["date"]
+            if (start and d < start) or (end and d > end):
+                continue
+            row, _ = swing_levels(bars[:i + 1], prof, min_price, min_volume)
+            if not row:
+                continue
+            ev, day = forward_outcome(row["trigger_level"], row["invalidation_level"], bars[i + 1:i + 1 + hmax])
+            events.append({"symbol": sym, "date": d.isoformat(), "primary": row["primary"],
+                           "setups": row["setups"], "trigger_level": row["trigger_level"],
+                           "invalidation_level": row["invalidation_level"], "event": ev, "day": day})
+    summary = {"signals": len(events), "symbols": len(charts),
+               "with_signal": len(set(e["symbol"] for e in events)), "horizons": {}, "by_setup": {}}
+
+    def tally(evs):
+        out = {}
+        for h in horizons:
+            c = {"trigger_first": 0, "invalidation_first": 0, "ambiguous": 0, "neither": 0}
+            for e in evs:
+                if e["event"] and e["day"] <= h:
+                    c[{"trigger": "trigger_first", "invalidation": "invalidation_first",
+                       "ambiguous": "ambiguous"}[e["event"]]] += 1
+                else:
+                    c["neither"] += 1
+            n = len(evs)
+            c["pct"] = {k: round(v * 100.0 / n, 1) if n else None for k, v in list(c.items())}
+            out[str(h)] = c
+        return out
+    summary["horizons"] = tally(events)
+    for key, _ in SWING_SETUPS:
+        sub = [e for e in events if e["primary"] == key]
+        if sub:
+            summary["by_setup"][key] = dict(tally(sub), signals=len(sub))
+    return summary, events
+
+
+class Cache(object):
+    """Daily data on disk, keyed by the last complete session: the same morning re-runs from disk.
+    Never used for pre-market or intraday data."""
+
+    def __init__(self, folder, key):
+        self.folder, self.key, self.hits, self.misses = folder, key, 0, 0
+
+    def _file(self, path):
+        import hashlib
+        return os.path.join(self.folder, "%s-%s.json" % (self.key, hashlib.sha1(path.encode()).hexdigest()[:20]))
+
+    def get(self, path):
+        f = self._file(path)
+        if os.path.exists(f):
+            self.hits += 1
+            with open(f, encoding="utf-8") as fh:
+                return fh.read()
+        self.misses += 1
+        return None
+
+    def put(self, path, text):
+        try:
+            doc = json.loads(text)
+        except ValueError:
+            return
+        if isinstance(doc, dict) and ((doc.get("chart") or {}).get("error") or (doc.get("spark") or {}).get("error")):
+            return  # never keep an error
+        os.makedirs(self.folder, exist_ok=True)
+        tmp = self._file(path) + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp, self._file(path))
+
+
 # ---------------------------------------------------------------- fetching
 
 def progress(a, msg):
@@ -978,16 +1481,25 @@ def progress(a, msg):
         print(msg, file=sys.stderr)
 
 
-def fetch_spark(symbols, rng, interval, pause, a=None, prepost=False):
-    """Batches of 20. -> ({SYM: series}, {SYM: error})."""
+def fetch_spark(symbols, rng, interval, pause, a=None, prepost=False, cache=None):
+    """Batches of 20. -> ({SYM: series}, {SYM: error}). With a Cache, a batch already on disk
+    is read from it and costs no request and no pause."""
     data, failed = {}, {}
     batches = [symbols[i:i + SPARK_MAX] for i in range(0, len(symbols), SPARK_MAX)]
+    asked = 0
     for k, batch in enumerate(batches):
-        if k and pause:
-            SLEEP(pause)
         wanted = {to_yahoo(s): s for s in batch}
+        path = spark_path(batch, rng, interval, prepost)
+        text = cache.get(path) if cache is not None else None
         try:
-            got = parse_spark(yahoo_get(spark_path(batch, rng, interval, prepost)), wanted)
+            if text is None:
+                if asked and pause:
+                    SLEEP(pause)
+                asked += 1
+                text = yahoo_get(path)
+                if cache is not None:
+                    cache.put(path, text)
+            got = parse_spark(text, wanted)
         except (ScanError, ValueError) as e:
             for s in batch:
                 failed[s] = str(e)
@@ -1381,8 +1893,302 @@ def _p(x):
     return "{:,.2f}".format(x)
 
 
+SWING_COOLDOWN = 60.0   # seconds to wait when Yahoo keeps answering 429 in stage 2
+SWING_MAX_429 = 3       # stage 2 stops (PARTIAL) after this many 429s in a row, even after a cooldown
+
+
+def fetch_daily_charts(symbols, rng, pause, cache, a=None, label="v8 daily charts"):
+    """One v8 daily chart per symbol, cache first. A 429 that survives yahoo_get's own retry earns
+    one SWING_COOLDOWN wait and a last try; SWING_MAX_429 such failures in a row stop the stage.
+    -> (series {SYM: series}, failed {SYM: why}, unchecked [SYM])."""
+    out, failed, asked, in_a_row = {}, {}, 0, 0
+    for k, sym in enumerate(symbols):
+        path = chart_path(sym, rng, "1d")
+        text = cache.get(path) if cache is not None else None
+        try:
+            if text is None:
+                for tries in (0, 1):
+                    if asked and pause:
+                        SLEEP(pause)
+                    asked += 1
+                    try:
+                        text = yahoo_get(path)
+                        in_a_row = 0
+                        break
+                    except ScanError as e:
+                        if "429" not in str(e):
+                            raise
+                        in_a_row += 1
+                        if in_a_row >= SWING_MAX_429:
+                            return out, dict(failed, **{sym: str(e)}), symbols[k + 1:]
+                        if tries == 0:
+                            SLEEP(SWING_COOLDOWN)
+                            continue
+                        raise
+                if cache is not None:
+                    cache.put(path, text)
+            out[sym] = parse_chart(text, sym)
+        except ScanError as e:
+            failed[sym] = str(e)
+        if a is not None and (k + 1) % 100 == 0:
+            progress(a, "  %s: %d of %d" % (label, k + 1, len(symbols)))
+    return out, failed, []
+
+
+def _swing_universe(a):
+    """Stage-1 data: (symbols, data, failed, cache)."""
+    offline_syms = None
+    if a.offline:
+        data, failed = load_offline(a.offline)
+        offline_syms = sorted(set(data) | set(failed))
+    symbols = read_symbols(a, offline_syms)
+    return symbols, (data if a.offline else None), (failed if a.offline else None)
+
+
+def cmd_swing(a):
+    t0 = time.time()
+    now = parse_now(a.now)
+    prof = load_profile(a.profile)
+    last_session = last_complete_session(now)
+    cache = None if (a.no_cache or a.offline) else Cache(a.cache_dir, last_session.isoformat())
+    symbols, data, failed = _swing_universe(a)
+    # stage 1: every symbol, spark daily closes
+    if data is None:
+        progress(a, "Stage 1: daily closes for %s symbols (%d spark requests, cache %s)..."
+                 % ("{:,}".format(len(symbols)), (len(symbols) + SPARK_MAX - 1) // SPARK_MAX,
+                    "on" if cache else "off"))
+        data, failed = fetch_spark(symbols, a.range, "1d", a.pause, a, cache=cache)
+    cands, c1 = swing_stage1(data, symbols, now, a.min_price, a.min_volume, prof)
+    nfailed1 = len(symbols) - c1["fetched"]
+    # stage 2: every candidate (or --max-confirm), the v8 daily chart
+    todo = [x["symbol"] for x in cands]
+    if a.max_confirm and len(todo) > a.max_confirm:
+        unchecked = todo[a.max_confirm:]
+        todo = todo[:a.max_confirm]
+    else:
+        unchecked = []
+    if a.daily_offline:
+        ddata, dfailed = load_offline(a.daily_offline)
+        dfailed = dict(dfailed, **{s: "not in the offline daily file" for s in todo if s not in ddata and s not in dfailed})
+        stopped = []
+    else:
+        progress(a, "Stage 2: v8 daily charts for %s candidates (one request each, cache %s)..."
+                 % ("{:,}".format(len(todo)), "on" if cache else "off"))
+        ddata, dfailed, stopped = fetch_daily_charts(todo, a.range, a.pause, cache, a)
+    unchecked += stopped
+    rows, reasons = [], {}
+    for sym in todo:
+        if sym not in ddata:
+            continue
+        try:
+            bars = daily_bars(ddata[sym], now)
+        except ScanError as e:
+            dfailed[sym] = str(e)
+            continue
+        if not bars or bars[-1]["date"] != last_session:
+            reasons["old_close"] = reasons.get("old_close", 0) + 1
+            continue
+        row, why = swing_levels(bars, prof, a.min_price, 0)
+        if row is None:
+            reasons[why] = reasons.get(why, 0) + 1
+            continue
+        row["symbol"] = sym
+        rows.append(row)
+    # stage 3: the confirmed charts' pre-market
+    day, cutoff, pm_note, pmdata = None, None, "", None
+    try:
+        at = parse_hhmm(a.at) if a.at else None
+        explicit = None
+        if a.pm_offline and not a.now:
+            raise ScanError("offline pre-market replay: give --now \"YYYY-MM-DD HH:MM\"")
+        day, cutoff = premarket_window(now, at, explicit)
+    except ScanError as e:
+        pm_note = str(e)
+    if day is not None and rows:
+        if a.pm_offline:
+            pmdata, _ = load_offline(a.pm_offline)
+        elif a.offline:
+            pm_note = "offline run without --pm-offline: pre-market not checked"
+        elif to_eastern(parse_now(None)).date() != day:
+            pm_note = "Yahoo's live pre-market is today's only: replay with --pm-offline"
+        else:
+            syms = [r["symbol"] for r in rows]
+            progress(a, "Stage 3: pre-market prints for %d confirmed charts (%d spark requests)..."
+                     % (len(syms), (len(syms) + SPARK_MAX - 1) // SPARK_MAX))
+            pmdata, _ = fetch_spark(syms, "1d", "%dm" % BAR_MIN, a.pause, a, prepost=True)
+    if pmdata is not None and day is not None:
+        if prev_trading_day(day) != last_session:
+            pm_note = "the daily bars end %s, not the session before %s: pre-market not compared" % (
+                last_session.isoformat(), day.isoformat())
+            pmdata = None
+    swing_premarket(rows, pmdata if day is not None else None, day, cutoff, prof)
+    earnings = read_earnings(a.earnings) if a.earnings else None
+    window = swing_earnings(rows, earnings, last_session, int(prof["hold_days"]))
+    hits, invalidated = rank_swing(rows)
+    nfailed2 = len([s for s in todo if s in dfailed])
+    states = {k: sum(1 for r in rows if r["pm_status"] == k) for k, _ in SWING_PM_STATES}
+    as_of = "daily bars through %s close%s" % (last_session.isoformat(), (
+        "; pre-market %s %s ET" % (day.isoformat(), cutoff.strftime("%H:%M"))) if pmdata is not None else "")
+    doc = {"created_by": "trader-scanner", "created_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "mode": "swing",
+           "as_of": as_of, "last_session": last_session.isoformat(),
+           "premarket_checked": pmdata is not None, "premarket_note": pm_note or None,
+           "universe": len(symbols), "scanned": c1["scanned"], "failed": nfailed1 + nfailed2,
+           "candidates": c1["candidates"], "confirmed": len(rows), "unchecked": len(unchecked),
+           "source": "yahoo spark 1d (stage 1), v8 chart 1d (stage 2), spark 5m includePrePost (stage 3)",
+           "profile": prof, "filters": {"min_price": a.min_price, "min_volume": a.min_volume},
+           "rank_rule": SWING_RANK_RULE, "hold_days": prof["hold_days"],
+           "earnings_window": [window[0].isoformat(), window[-1].isoformat()],
+           "earnings_source": os.path.basename(a.earnings) if a.earnings else None,
+           "note": NOTE + " Long only; the levels are rules, not predictions.",
+           "hits": hits, "invalidated": invalidated}
+    if a.offline:
+        doc["offline"] = os.path.basename(a.offline.rstrip("/"))
+    if not a.no_write:
+        write_json(a.out, doc)
+    counts = dict(c1, confirm_dropped=reasons, stage2_failed=nfailed2, pm_states=states,
+                  cache_hits=cache.hits if cache else 0, cache_misses=cache.misses if cache else 0)
+    if a.json:
+        print(json.dumps(dict(doc, counts=counts, seconds=round(time.time() - t0, 1)), indent=2))
+        return 0 if hits or invalidated else 1
+    local = to_eastern(now)
+    print("Swing scan (2 to %d sessions, long only), %s ET, profile %s. Daily bars through %s close."
+          % (prof["hold_days"], local.strftime("%a %Y-%m-%d %H:%M"), prof["name"], last_session.isoformat()))
+    print("Stage 1: fetched %s of %s charts%s; %s scanned (%s under the floors $%s / %s shares, %s short history, "
+          "%s no close from %s); %s candidates."
+          % ("{:,}".format(c1["fetched"]), "{:,}".format(len(symbols)),
+             (" (%s failed or had no data)" % "{:,}".format(nfailed1)) if nfailed1 else "",
+             "{:,}".format(c1["scanned"]), "{:,}".format(c1["illiquid"]), _n(a.min_price),
+             "{:,}".format(a.min_volume), c1["short"], c1["old_close"], last_session.isoformat(),
+             "{:,}".format(c1["candidates"])))
+    dropped = ", ".join("%d %s" % (v, k.replace("_", " ")) for k, v in sorted(reasons.items()))
+    print("Stage 2: %s v8 daily charts checked%s; %s confirmed%s."
+          % ("{:,}".format(len(todo) - len(stopped)), (" (%d failed)" % nfailed2) if nfailed2 else "",
+             "{:,}".format(len(rows)), (" (dropped: %s)" % dropped) if dropped else ""))
+    if unchecked:
+        print("PARTIAL: %s candidates were not checked%s." % ("{:,}".format(len(unchecked)), (
+            " (Yahoo kept answering 429; re-run later, the cache keeps what came back)" if stopped
+            else " (--max-confirm %d)" % a.max_confirm)))
+    if pmdata is not None:
+        newest = max((r["pm_time"] for r in rows if r["pm_time"]), default=None)
+        print("Stage 3: pre-market at %s ET, newest print %s ET. Pre-market volume: unavailable (Yahoo reports 0)."
+              % (cutoff.strftime("%H:%M"), newest or "none"))
+    else:
+        print("Stage 3: pre-market not checked: %s" % (pm_note or "nothing to check"))
+    print("Pre-market states: " + ", ".join("%d %s" % (states[k], k) for k, _ in SWING_PM_STATES if states[k]) + "."
+          if rows else "Pre-market states: none.")
+    print("Earnings: %s." % ("not checked (no --earnings file): the column says n/a" if earnings is None else
+                             "from %s, window %s to %s" % (os.path.basename(a.earnings), window[0], window[-1])))
+    print("Order: %s. Volume ratio is shown, never used to drop a chart." % SWING_RANK_RULE)
+    if hits:
+        print("%d chart%s matched a swing rule:" % (len(hits), "" if len(hits) == 1 else "s"))
+        for r in hits[:a.show]:
+            _print_swing(r)
+        if len(hits) > a.show:
+            print("  ... and %d more in %s (--show N for more)." % (len(hits) - a.show, a.out))
+    else:
+        print("No chart matched a swing rule (outside the invalidated list).")
+    if invalidated:
+        print("INVALIDATED in the pre-market (price under the invalidation level), listed apart:")
+        for r in invalidated[:a.show]:
+            _print_swing(r)
+    if not a.no_write:
+        print("Wrote %s (mode swing, %d hit%s, %d invalidated). trader/watchlist.json is not touched."
+              % (a.out, len(hits), "" if len(hits) == 1 else "s", len(invalidated)))
+    print(NOTE + " Next: pick one chart, /trader-news --tickers TICKER, then /trader-entry TICKER --setup level "
+          "--level <trigger>.")
+    return 0 if hits or invalidated else 1
+
+
+def _print_swing(r):
+    pm = ("PM %s %+.2f%% %s" % (money(r["pm_price"]), r["gap_pct"], r["pm_status"])
+          if r["pm_price"] is not None else "PM %s" % r["pm_status"])
+    er = {"not_checked": "n/a", "unknown": "unknown", "none_in_window": "none in window"}.get(
+        r["earnings"], "IN WINDOW %s" % r["earnings_date"])
+    print("  %4s %-6s %10s  trigger %s (+%.2f%%)  invalidation %s (%.2f%%)  ATR %.2f%%  vol x%s  RSI %s  %s  "
+          "earnings %s  [%s]" % (
+              ("%d." % r["rank"]) if r.get("rank") else "-", r["symbol"], money(r["close"]), _p(r["trigger_level"]),
+              r["to_trigger_pct"], _p(r["invalidation_level"]), r["to_invalidation_pct"], r["atr_pct"],
+              "%.2f" % r["volume_ratio"] if r["volume_ratio"] is not None else "n/a",
+              "%.1f" % r["rsi"] if r["rsi"] is not None else "n/a", pm, er,
+              ", ".join(SWING_LABEL[t] for t in r["setups"])))
+
+
+def cmd_swing_history(a):
+    t0 = time.time()
+    now = parse_now(a.now)
+    prof = load_profile(a.profile)
+    horizons = sorted(set(int(x) for x in re.split(r"[,\s]+", a.horizons) if x))
+    if not horizons or min(horizons) < 1:
+        raise ScanError("--horizons wants trading-day counts like 2,3,5")
+    last_session = last_complete_session(now)
+    cache = None if (a.no_cache or a.daily_offline) else Cache(a.cache_dir, last_session.isoformat())
+    if a.daily_offline:
+        ddata, dfailed = load_offline(a.daily_offline)
+        symbols = read_symbols(a, sorted(set(ddata) | set(dfailed)))
+    else:
+        symbols = read_symbols(a)
+        progress(a, "v8 daily charts (%s) for %s symbols, cache %s..." % (a.range, "{:,}".format(len(symbols)),
+                                                                        "on" if cache else "off"))
+        ddata, dfailed, stopped = fetch_daily_charts(symbols, a.range, a.pause, cache, a)
+        for s in stopped:
+            dfailed[s] = "not fetched: Yahoo kept answering 429"
+    charts = {}
+    for s in symbols:
+        if s in ddata:
+            try:
+                charts[s] = daily_bars(ddata[s], now)
+            except ScanError as e:
+                dfailed[s] = str(e)
+    start = datetime.date.fromisoformat(a.start) if a.start else None
+    end = datetime.date.fromisoformat(a.end) if a.end else None
+    summary, events = swing_history(charts, prof, horizons, a.min_price, a.min_volume, start, end)
+    span = [min((e["date"] for e in events), default=None), max((e["date"] for e in events), default=None)]
+    doc = {"created_by": "trader-scanner", "created_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+           "mode": "swing-history", "profile": prof, "horizons": horizons,
+           "symbols": len(symbols), "charts": len(charts), "failed": len(dfailed),
+           "signal_dates": span, "filters": {"min_price": a.min_price, "min_volume": a.min_volume},
+           "method": ("walk-forward on complete daily bars: the stage 1-2 rule runs on the bars up to each "
+                      "session only; the next bars are read only to see which level comes first. An open at or "
+                      "past a level settles that day; both levels inside one bar otherwise = ambiguous. "
+                      "No pre-market history: stage 3 is not replayed. Counts, not returns."),
+           "summary": summary}
+    if a.events:
+        doc["events"] = events
+    if not a.no_write:
+        write_json(a.out, doc)
+    if a.json:
+        print(json.dumps(dict(doc, seconds=round(time.time() - t0, 1)), indent=2))
+        return 0 if events else 1
+    print("Swing history, profile %s: %s charts of %s symbols%s, daily bars through %s, signals %s to %s."
+          % (prof["name"], "{:,}".format(len(charts)), "{:,}".format(len(symbols)),
+             (" (%d failed)" % len(dfailed)) if dfailed else "", last_session.isoformat(), span[0], span[1]))
+    print("Walk-forward, no future bars in the rule. %s signals on %s charts (one per chart per session that matched)."
+          % ("{:,}".format(summary["signals"]), "{:,}".format(summary["with_signal"])))
+    print("Which level the next sessions reached first (an open past a level settles the day; both inside one "
+          "bar = ambiguous):")
+
+    def line(name, tal, n):
+        for h in horizons:
+            c = tal[str(h)]
+            print("  %-34s %d sessions: trigger first %5.1f%%  invalidation first %5.1f%%  ambiguous %4.1f%%  "
+                  "neither %5.1f%%   (n=%s)" % (name, h, c["pct"]["trigger_first"] or 0, c["pct"]["invalidation_first"] or 0,
+                                               c["pct"]["ambiguous"] or 0, c["pct"]["neither"] or 0, "{:,}".format(n)))
+    if summary["signals"]:
+        line("all setups", summary["horizons"], summary["signals"])
+        for key, _ in SWING_SETUPS:
+            if key in summary["by_setup"]:
+                line(SWING_LABEL[key], summary["by_setup"][key], summary["by_setup"][key]["signals"])
+    else:
+        print("  no signals.")
+    if not a.no_write:
+        print("Wrote %s." % a.out)
+    print("Counts of which level came first, not returns and not a forecast. Pre-market (stage 3) has no free "
+          "history and is not replayed.")
+    return 0 if events else 1
+
+
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="Chart Scanner (trader-scanner): daily setups, pre-market gappers and opening-range breakouts.")
+    ap = argparse.ArgumentParser(description="Chart Scanner (trader-scanner): daily setups, pre-market gappers, opening-range breakouts and 2 to 5 day swing setups.")
     sub = ap.add_subparsers(dest="cmd")
 
     p = sub.add_parser("universe", help="download Nasdaq Trader's lists -> trader/universe.txt")
@@ -1430,13 +2236,36 @@ def main(argv=None):
                    help='pre-market volumes: {"TSLA": 812345} or FMP aftermarket-quote answers')
     p.add_argument("--daily-offline", metavar="PATH", help="daily closes for the setups, instead of the network")
     p.add_argument("--at", help="cut the clock at this New York time, HH:MM")
+
+    def swing_common(p):
+        p.add_argument("--profile", metavar="FILE", help="JSON that overrides any key of the trial profile")
+        p.add_argument("--range", default="1y", help="daily history to fetch (1y; 6mo is the least that works)")
+        p.add_argument("--cache-dir", default=SWING_CACHE, help="daily data cache (%s)" % SWING_CACHE)
+        p.add_argument("--no-cache", action="store_true")
+        p.add_argument("--daily-offline", metavar="PATH", help="v8 daily charts instead of the network")
+    p = sub.add_parser("swing", help="2 to 5 day long swing setups, then their pre-market state")
+    common(p, 5.0, 1000000)
+    swing_common(p)
+    p.set_defaults(out="trader/swing.json")
+    p.add_argument("--max-confirm", type=int, default=0, help="stage-2 charts to check (0 = every candidate)")
+    p.add_argument("--pm-offline", metavar="PATH", help="pre-market spark answer instead of the network")
+    p.add_argument("--earnings", metavar="FILE", help='optional: {"TSLA": "2026-11-10"} or FMP earnings-calendar rows')
+    p.add_argument("--at", help="cut the pre-market clock at this New York time, HH:MM")
+    p = sub.add_parser("swing-history", help="walk-forward check of the swing rule: which level came first")
+    common(p, 5.0, 1000000)
+    swing_common(p)
+    p.set_defaults(out="trader/swing-history.json")
+    p.add_argument("--horizons", default="2,3,5", help="trading days to look ahead (2,3,5)")
+    p.add_argument("--start", help="first signal date, YYYY-MM-DD")
+    p.add_argument("--end", help="last signal date, YYYY-MM-DD")
+    p.add_argument("--events", action="store_true", help="also write every signal and its outcome")
     a = ap.parse_args(argv)
     if not a.cmd:
         ap.print_help()
         return 1
     try:
         return {"universe": cmd_universe, "daily": cmd_daily, "orb": cmd_orb,
-                "premarket": cmd_premarket}[a.cmd](a)
+                "premarket": cmd_premarket, "swing": cmd_swing, "swing-history": cmd_swing_history}[a.cmd](a)
     except ScanError as e:
         print("scan.py: %s" % e, file=sys.stderr)
         return 1

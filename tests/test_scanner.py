@@ -836,3 +836,340 @@ class Premarket(unittest.TestCase):
         self.assertTrue(seen[0].endswith("&includePrePost=true"))
         self.assertNotIn("includePrePost", seen[1])
         self.assertEqual((data, failed), ({}, {"AAPL": "no data from Yahoo"}))
+
+
+# ---------------------------------------------------------------- swing
+SWING_V8 = os.path.join(SDIR, "swing-v8-1d-1y-live-2026-12-24.json.gz")  # real v8 1d, 1y, same 20, to Dec 23
+
+
+def trading_days(end, n):
+    """The n trading days that end on `end` (YYYY-MM-DD), oldest first."""
+    d, out = D.fromisoformat(end), []
+    while len(out) < n:
+        if scan.trading_day(d)[0]:
+            out.append(d)
+        d -= datetime.timedelta(days=1)
+    return out[::-1]
+
+
+def daily_series(closes, end="2026-11-04", highs=None, lows=None, opens=None, vols=None, meta=None):
+    """A v8-like daily series ending on `end`, one bar a trading day stamped 9:30 ET."""
+    days = trading_days(end, len(closes))
+    t = [ts(d.isoformat() + " 09:30") for d in days]
+    return {"t": t, "c": list(closes), "o": list(opens or closes),
+            "h": list(highs or [c * 1.01 for c in closes]), "l": list(lows or [c * 0.99 for c in closes]),
+            "v": list(vols or [2000000] * len(closes)),
+            "meta": dict({"regularMarketPrice": closes[-1], "regularMarketVolume": 2000000}, **(meta or {}))}
+
+
+AFTER_CLOSE = scan.parse_now("2026-11-04 18:00")
+
+
+def prof(**over):
+    return scan._merge(scan.load_profile(), over)
+
+
+class SwingSetups(unittest.TestCase):
+    def tags(self, closes, p=None):
+        return scan.swing_setups(closes, p or scan.load_profile())[0]
+
+    def test_breakout_and_near_high(self):
+        base = [100 + i * 0.5 for i in range(60)]           # steady uptrend
+        self.assertIn("breakout_20d", self.tags(base))
+        near = base[:-1] + [max(base[-21:-1]) * 0.98]       # 2 % under the 20-day closing high
+        t = self.tags(near)
+        self.assertIn("near_high_20d", t)
+        self.assertNotIn("breakout_20d", t)
+        far = base[:-1] + [max(base[-21:-1]) * 0.96]        # 4 %: outside the trial 3 %
+        self.assertNotIn("near_high_20d", self.tags(far))
+        wide = prof(setups={"near_high_20d": {"max_below_pct": 5.0, "above_ma20": False}})
+        self.assertIn("near_high_20d", self.tags(far, wide))
+
+    def test_bull_flag_needs_the_run_the_range_and_ma20(self):
+        c = [100.0] * 44 + [100 + 2 * i for i in range(1, 12)] + [121, 121.5, 120.8, 121.2, 121.0]
+        self.assertIn("bull_flag", self.tags(c))
+        loose = c[:-5] + [121, 128, 120, 127, 121]           # 5 closes over a 5 % range
+        self.assertNotIn("bull_flag", self.tags(loose))
+
+    def test_trend_gates_reclaim(self):
+        down = [200 - i for i in range(58)] + [140.0, 160.0]   # reclaims MA20 under a falling MA50
+        tags, nums, _ = scan.swing_setups(down, scan.load_profile())
+        self.assertEqual((nums["above_ma50"], nums["ma20_rising"], nums["trend_ok"]), (False, False, False))
+        self.assertNotIn("reclaim_ma20", tags)
+        off = prof(setups={"reclaim_ma20": {"require_trend": False}})
+        self.assertIn("reclaim_ma20", scan.swing_setups(down, off)[0])
+
+    def test_pullback_window_and_rsi(self):
+        base, x = [], 100.0
+        for i in range(56):                                      # a zig-zag uptrend
+            x += 2 if i % 2 == 0 else -1.2
+            base.append(round(x, 2))
+        dip = lambda k: base + [round(base[-1] - 0.9 * j, 2) for j in range(1, k + 1)]
+        self.assertEqual([("pullback_ma20" in self.tags(dip(k))) for k in range(1, 8)],
+                         [False, False, True, True, True, False, False])   # within 2 % of MA20, RSI 40-55
+        nums = scan.swing_setups(dip(4), scan.load_profile())[1]
+        self.assertTrue(abs(nums["ma20_dist_pct"]) <= 2 and 40 <= nums["rsi"] <= 55 and nums["trend_ok"])
+        self.assertNotIn("pullback_ma20", self.tags(dip(4), prof(setups={"pullback_ma20": {"enabled": False}})))
+        self.assertIn("pullback_ma20", self.tags(dip(6), prof(setups={"pullback_ma20": {"max_dist_pct": 3.0}})))
+
+    def test_oversold_is_context_only(self):
+        c = [100 - i * 1.5 for i in range(60)]
+        tags, _, context = scan.swing_setups(c, scan.load_profile())
+        self.assertIn("oversold", context)
+        self.assertNotIn("oversold", tags)
+
+    def test_profile_override_and_refusal(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        good, bad = os.path.join(d, "p.json"), os.path.join(d, "bad.json")
+        with open(good, "w") as fh:
+            json.dump({"name": "mine", "premarket": {"extended_pct": 8}}, fh)
+        with open(bad, "w") as fh:
+            json.dump({"setups": {"moonshot": {}}}, fh)
+        p = scan.load_profile(good)
+        self.assertEqual((p["name"], p["premarket"]["extended_pct"], p["premarket"]["weak_pct"]), ("mine", 8, 2.0))
+        with self.assertRaises(scan.ScanError):
+            scan.load_profile(bad)
+        self.assertEqual(scan.SWING_PROFILE["premarket"]["extended_pct"], 5.0)   # the trial profile is untouched
+
+
+class SwingLevels(unittest.TestCase):
+    def bars(self, closes, **kw):
+        return scan.daily_bars(daily_series(closes, **kw), AFTER_CLOSE)
+
+    def test_levels_come_from_the_rules(self):
+        c = [100 + i * 0.5 for i in range(60)]
+        hi = [x + 1 for x in c]
+        lo = [x - 1 for x in c]
+        row, why = scan.swing_levels(self.bars(c, highs=hi, lows=lo), scan.load_profile())
+        self.assertIsNone(why)
+        self.assertEqual(row["primary"], "breakout_20d")
+        self.assertEqual(row["trigger_level"], round(hi[-1], 2))          # 1 session for a breakout
+        self.assertEqual(row["invalidation_level"], round(min(lo[-5:]), 2))  # lowest low of 5 sessions
+        self.assertEqual(row["level"], row["trigger_level"])              # what /trader-entry --setup level reads
+        self.assertEqual(row["close_date"], "2026-11-04")
+
+    def test_extension_filter_and_volume_ratio_is_info(self):
+        c = [100.0] * 40 + [100 + i * 3 for i in range(1, 21)]           # straight up, far over the MA20
+        p = scan.load_profile()
+        row, why = scan.swing_levels(self.bars(c), p)
+        self.assertEqual((row, why), (None, "extended_daily"))
+        row, why = scan.swing_levels(self.bars(c), prof(confirm={"max_ext_atr": None}))
+        self.assertIsNotNone(row)
+        vols = [1000000] * 59 + [5000000]
+        row2, _ = scan.swing_levels(self.bars(c, vols=vols), prof(confirm={"max_ext_atr": None}))
+        self.assertEqual(row2["volume_ratio"], 5.0)
+        row3, _ = scan.swing_levels(self.bars(c, vols=[1000000] * 59 + [10]), prof(confirm={"max_ext_atr": None}))
+        self.assertIsNotNone(row3)                                       # a tiny volume never drops a chart
+
+    def test_missing_high_is_not_made_up(self):
+        s = daily_series([100 + i for i in range(60)])
+        s["h"][-3] = None
+        with self.assertRaises(scan.ScanError):
+            scan.daily_bars(s, AFTER_CLOSE)
+
+    def test_todays_bar_is_not_yesterdays_close(self):
+        s = daily_series([100 + i for i in range(60)], end="2026-11-05")   # a Nov 5 bar exists in the data
+        self.assertEqual(scan.daily_bars(s, scan.parse_now("2026-11-05 08:00"))[-1]["date"], D(2026, 11, 4))
+        self.assertEqual(scan.daily_bars(s, scan.parse_now("2026-11-05 15:59"))[-1]["date"], D(2026, 11, 4))
+        self.assertEqual(scan.daily_bars(s, scan.parse_now("2026-11-05 16:00"))[-1]["date"], D(2026, 11, 5))
+        self.assertEqual(scan.last_complete_session(scan.parse_now("2026-11-05 08:00")), D(2026, 11, 4))
+        self.assertEqual(scan.last_complete_session(scan.parse_now("2026-11-09 08:00")), D(2026, 11, 6))  # Monday
+        self.assertEqual(scan.last_complete_session(scan.parse_now("2026-11-27 13:00")), D(2026, 11, 27))  # half day
+
+    def test_stage_one_drops_an_old_close(self):
+        fresh = daily_series([100 + i * 0.5 for i in range(60)])
+        old = daily_series([100 + i * 0.5 for i in range(60)], end="2026-11-02")
+        cands, counts = scan.swing_stage1({"A": fresh, "B": old}, ["A", "B", "C"], AFTER_CLOSE, 5, 1000000,
+                                          scan.load_profile())
+        self.assertEqual([c["symbol"] for c in cands], ["A"])
+        self.assertEqual((counts["fetched"], counts["old_close"], counts["scanned"]), (2, 1, 1))
+
+
+class SwingPremarket(unittest.TestCase):
+    def test_states_and_boundaries(self):
+        p = scan.load_profile()
+        f = lambda price: scan.swing_pm_state(price, 100.0, 95.0, p)[0]
+        self.assertEqual([f(106), f(105), f(104.99), f(100.01), f(100), f(98), f(97.99), f(94.99)],
+                         ["extended", "extended", "confirming", "confirming", "flat", "flat", "weak", "invalidated"])
+
+    def test_nothing_is_dropped_and_invalidated_is_apart(self):
+        rows = [{"symbol": s, "setups": ["breakout_20d"], "close": 100.0, "trigger_level": 101.0,
+                 "invalidation_level": 95.0, "to_trigger_pct": 1.0, "dollar_volume": 1e8} for s in "ABCDE"]
+        data = {"A": pm_series([104, 104.5], prev=100), "B": pm_series([99.0], prev=100),
+                "C": pm_series([96.0], prev=100), "D": pm_series([94.0], prev=100)}   # E: no print
+        scan.swing_premarket(rows, data, DAY_PM, NOW_PM, scan.load_profile())
+        st = {r["symbol"]: r["pm_status"] for r in rows}
+        self.assertEqual(st, {"A": "confirming", "B": "flat", "C": "weak", "D": "invalidated", "E": "no_data"})
+        hits, inval = scan.rank_swing(rows)
+        self.assertEqual(sorted(r["symbol"] for r in hits), ["A", "B", "C", "E"])
+        self.assertEqual([r["symbol"] for r in inval], ["D"])
+        self.assertIsNone(next(r for r in rows if r["symbol"] == "E")["gap_pct"])   # unknown, not 0
+
+    def test_not_checked_outside_the_window(self):
+        rows = [{"symbol": "A", "close": 100.0, "trigger_level": 101.0, "invalidation_level": 95.0}]
+        scan.swing_premarket(rows, None, None, None, scan.load_profile())
+        self.assertEqual(rows[0]["pm_status"], "not_checked")
+
+    def test_simple_rank(self):
+        mk = lambda s, n, d, dv: {"symbol": s, "setups": ["x"] * n, "to_trigger_pct": d, "dollar_volume": dv}
+        hits, _ = scan.rank_swing([mk("C", 1, 0.5, 9e9), mk("A", 2, 3.0, 1), mk("B", 1, 0.5, 1e9), mk("D", 1, 0.2, 1)])
+        self.assertEqual([r["symbol"] for r in hits], ["A", "D", "C", "B"])
+
+
+class SwingEarnings(unittest.TestCase):
+    def test_marks_and_formats(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        p = os.path.join(d, "e.json")
+        with open(p, "w") as fh:
+            json.dump([{"symbol": "AAA", "date": "2026-11-09"}, {"symbol": "BBB", "date": "2026-12-20"},
+                       {"symbol": "CCC", "date": "not a date"}], fh)
+        e = scan.read_earnings(p)
+        self.assertEqual(sorted(e), ["AAA", "BBB"])
+        rows = [{"symbol": s} for s in ("AAA", "BBB", "ZZZ")]
+        window = scan.swing_earnings(rows, e, D(2026, 11, 4), 5)
+        self.assertEqual((window[0], window[-1]), (D(2026, 11, 5), D(2026, 11, 11)))
+        self.assertEqual([r["earnings"] for r in rows], ["in_window", "none_in_window", "unknown"])
+        rows = [{"symbol": "AAA"}]
+        scan.swing_earnings(rows, None, D(2026, 11, 4), 5)
+        self.assertEqual((rows[0]["earnings"], rows[0]["earnings_date"]), ("not_checked", None))
+
+
+class SwingHistory(unittest.TestCase):
+    def test_forward_outcome(self):
+        b = lambda o, h, l: {"o": o, "h": h, "l": l}
+        f = scan.forward_outcome
+        self.assertEqual(f(110, 90, [b(100, 105, 95), b(100, 111, 99)]), ("trigger", 2))
+        self.assertEqual(f(110, 90, [b(100, 105, 89)]), ("invalidation", 1))
+        self.assertEqual(f(110, 90, [b(100, 111, 89)]), ("ambiguous", 1))
+        self.assertEqual(f(110, 90, [b(112, 113, 85)]), ("trigger", 1))       # the open settles the order
+        self.assertEqual(f(110, 90, [b(88, 115, 80)]), ("invalidation", 1))
+        self.assertEqual(f(110, 90, [b(100, 105, 95)]), (None, None))
+
+    def test_no_future_bars_in_the_rule(self):
+        c = [100 + i * 0.5 for i in range(80)]
+        bars = scan.daily_bars(daily_series(c, end="2026-11-04"), AFTER_CLOSE)
+        p = scan.load_profile()
+        cut = 65
+        before, _ = scan.swing_levels(bars[:cut], p)
+        changed = [dict(x) for x in bars]
+        for x in changed[cut:]:
+            x.update(o=1.0, h=1.0, l=0.5, c=0.8)                              # wreck every later bar
+        after, _ = scan.swing_levels(changed[:cut], p)
+        self.assertEqual(before, after)
+        s1, ev1 = scan.swing_history({"A": bars}, p, (2, 3, 5))
+        stop = bars[cut - 6]["date"]
+        s2, ev2 = scan.swing_history({"A": changed}, p, (2, 3, 5), end=stop)
+        same = [e for e in ev1 if e["date"] <= stop.isoformat()]
+        self.assertTrue(same)
+        self.assertEqual([(e["date"], e["trigger_level"], e["invalidation_level"]) for e in same],
+                         [(e["date"], e["trigger_level"], e["invalidation_level"]) for e in ev2])
+
+    def test_counts_add_up(self):
+        series = scan.load_offline(SWING_V8)[0]
+        charts = {s: scan.daily_bars(series[s], scan.parse_now("2026-12-24 02:00")) for s in ("AAPL", "TSLA", "F")}
+        summary, events = scan.swing_history(charts, scan.load_profile(), (2, 3, 5))
+        self.assertGreater(summary["signals"], 0)
+        for h in ("2", "3", "5"):
+            c = summary["horizons"][h]
+            self.assertEqual(c["trigger_first"] + c["invalidation_first"] + c["ambiguous"] + c["neither"],
+                             summary["signals"])
+        a, b = summary["horizons"]["2"], summary["horizons"]["5"]
+        self.assertLessEqual(a["trigger_first"], b["trigger_first"])          # a longer look only adds events
+        self.assertGreaterEqual(a["neither"], b["neither"])
+
+
+class SwingFetch(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d)
+        self.sleeps = []
+        old = (scan.yahoo_get, scan.SLEEP)
+        scan.SLEEP = self.sleeps.append
+        self.addCleanup(lambda: (setattr(scan, "yahoo_get", old[0]), setattr(scan, "SLEEP", old[1])))
+
+    def test_cache_serves_the_second_run(self):
+        calls = []
+        body = open(LIVE, encoding="utf-8").read()
+        scan.yahoo_get = lambda path: calls.append(path) or body
+        cache = scan.Cache(self.d, "2026-10-19")
+        syms = ["AMZN", "AMC"]
+        d1, _ = scan.fetch_spark(syms, "1y", "1d", 0.3, cache=cache)
+        d2, _ = scan.fetch_spark(syms, "1y", "1d", 0.3, cache=scan.Cache(self.d, "2026-10-19"))
+        self.assertEqual((len(calls), sorted(d1), sorted(d2)), (1, sorted(syms), sorted(syms)))
+        scan.fetch_spark(syms, "1y", "1d", 0.3, cache=scan.Cache(self.d, "2026-10-20"))   # next session: fresh
+        self.assertEqual(len(calls), 2)
+
+    def test_429_cools_down_then_stops(self):
+        calls = []
+
+        def busy(path):
+            calls.append(path)
+            raise scan.ScanError("Yahoo answered HTTP 429 for x")
+        scan.yahoo_get = busy
+        out, failed, unchecked = scan.fetch_daily_charts(["A", "B", "C", "D"], "1y", 0, None)
+        self.assertIn(scan.SWING_COOLDOWN, self.sleeps)
+        self.assertEqual((out, unchecked), ({}, ["C", "D"]))
+        self.assertEqual(sorted(failed), ["A", "B"])
+
+    def test_spark_without_cache_is_unchanged(self):
+        body = json.dumps({"spark": {"result": []}})
+        scan.yahoo_get = lambda path: body
+        scan.fetch_spark(["A%d" % i for i in range(45)], "3mo", "1d", 0.3)
+        self.assertEqual(self.sleeps, [0.3, 0.3])                             # 3 batches, 2 pauses, as before
+
+
+class SwingCli(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d)
+        self.out = os.path.join(self.d, "trader", "swing.json")
+        self.wl = os.path.join(self.d, "trader", "watchlist.json")
+
+    def args(self, *more):
+        return ["swing", "--offline", PM_DAILY, "--daily-offline", SWING_V8, "--pm-offline", PM_LIVE,
+                "--now", "2026-11-05 04:52", "--min-price", "0", "--min-volume", "0", "--out", self.out] + list(more)
+
+    def test_real_morning_replay(self):
+        code, out, _ = run(self.args())
+        self.assertEqual(code, 0)
+        doc = json.load(open(self.out))
+        self.assertFalse(os.path.exists(self.wl))                              # the day-trade watchlist is untouched
+        self.assertEqual((doc["mode"], doc["last_session"], doc["universe"], doc["premarket_checked"]),
+                         ("swing", "2026-11-04", 20, True))
+        aapl = next(h for h in doc["hits"] if h["symbol"] == "AAPL")
+        self.assertEqual((aapl["close"], aapl["close_date"], aapl["pm_price"], aapl["pm_status"]),
+                         (349.51, "2026-11-04", 350.58, "confirming"))
+        self.assertEqual([h["rank"] for h in doc["hits"]], list(range(1, len(doc["hits"]) + 1)))
+        self.assertIn("trader/watchlist.json is not touched", out)
+        self.assertIn("Earnings: not checked", out)
+        self.assertEqual(doc["profile"]["name"], "trial")
+        code2, _, _ = run(self.args())
+        self.assertEqual(json.load(open(self.out))["hits"], doc["hits"])     # deterministic
+
+    def test_premarket_is_never_a_drop_reason(self):
+        _, _, _ = run(self.args("--json", "--no-write"))
+        code, text, _ = run(self.args("--json", "--no-write"))
+        doc = json.loads(text)
+        code_n, text_n, _ = run(["swing", "--offline", PM_DAILY, "--daily-offline", SWING_V8, "--now",
+                                 "2026-11-05 04:52", "--min-price", "0", "--min-volume", "0", "--json", "--no-write"])
+        doc_n = json.loads(text_n)
+        self.assertEqual(sorted(h["symbol"] for h in doc["hits"] + doc["invalidated"]),
+                         sorted(h["symbol"] for h in doc_n["hits"]))          # same charts with or without PM
+        self.assertTrue(all(h["pm_status"] == "not_checked" for h in doc_n["hits"]))
+
+    def test_after_the_open_pm_is_not_checked(self):
+        code, out, _ = run(self.args("--now", "2026-11-05 10:30", "--no-write"))
+        self.assertIn("Stage 3: pre-market not checked", out)
+
+    def test_history_cli(self):
+        hist = os.path.join(self.d, "h.json")
+        code, out, _ = run(["swing-history", "--daily-offline", SWING_V8, "--now", "2026-12-24 02:00",
+                            "--min-price", "0", "--min-volume", "0", "--out", hist])
+        self.assertEqual(code, 0)
+        self.assertIn("2 sessions: trigger first", out)
+        self.assertIn("not returns", out)
+        doc = json.load(open(hist))
+        self.assertEqual(doc["horizons"], [2, 3, 5])
+        self.assertEqual(doc["mode"], "swing-history")
