@@ -252,12 +252,15 @@ class Valuation(unittest.TestCase):
         self.assertIsNone(v["pe_ttm"])                         # no fundamentals: n/a, never made up
 
     def test_pe_from_shares_and_net_income(self):
-        fu = {"status": "ok", "source": "Yahoo", "shares": 100.0, "shares_date": "2026-09-30",
+        fu = {"status": "ok", "source": "Yahoo", "currency": "USD", "shares": 100.0, "shares_date": "2026-09-30",
               "net_income_ttm": 50.0, "fcf_ttm": -1.0, "net_income_basis": "TTM to 2026-09-30"}
         v = bd.valuation(10.0, fu, None)
         self.assertEqual(v["pe_ttm"], 20.0)
         self.assertIsNone(v["p_fcf"])                          # negative FCF: n/a
         self.assertIsNone(v["peg"])
+        v = bd.valuation(10.0, dict(fu, currency="CNY"), None)
+        self.assertIsNone(v["pe_ttm"])                         # CNY profit, USD price: not converted
+        self.assertIn("CNY", v["pe_ttm_note"])
         v = bd.valuation(10.0, dict(fu, net_income_ttm=-5.0), None)
         self.assertIsNone(v["pe_ttm"])
         self.assertEqual(v["pe_ttm_note"], "n/a (net loss)")

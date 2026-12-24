@@ -339,10 +339,14 @@ def parse_yf(text):
             continue
         freq = "quarterly" if k.startswith("quarterly") else "annual"
         typ = k[len(freq):]
-        pts = sorted((x["asOfDate"], float(x["reportedValue"]["raw"])) for x in (r.get(k) or [])
-                     if x and x.get("reportedValue") and x["reportedValue"].get("raw") is not None)
+        good = [x for x in (r.get(k) or []) if x and x.get("reportedValue")
+                and x["reportedValue"].get("raw") is not None]
+        pts = sorted((x["asOfDate"], float(x["reportedValue"]["raw"])) for x in good)
         if pts:
             out[(freq, typ)] = pts
+            cur = sorted(good, key=lambda x: x["asOfDate"])[-1].get("currencyCode")
+            if cur and typ in ("NetIncomeCommonStockholders", "NetIncome", "TotalRevenue"):
+                out[("meta", "currency")] = [(cur, 0.0)]
     return out
 
 
@@ -370,6 +374,8 @@ def yahoo_fundamentals(raw, as_of):
     Only periods ending on or before as_of are used. TTM = the last 4 consecutive quarters; its year-ago
     comparison needs 8; otherwise the last two fiscal years are compared. Missing stays None."""
     cut = as_of.isoformat()
+    raw = dict(raw)
+    cur = (raw.pop(("meta", "currency"), None) or [(None, 0)])[0][0]
     raw = {k: [p for p in v if p[0] <= cut] for k, v in raw.items()}
     m = {}
     for key in YF_TYPES:
@@ -446,7 +452,7 @@ def yahoo_fundamentals(raw, as_of):
             improving[k] = e["latest_q"][1] > e["year_ago_q"][1]
         else:
             improving[k] = None
-    return {"status": "ok", "source": SOURCE_YAHOO_FUND,
+    return {"status": "ok", "source": SOURCE_YAHOO_FUND, "currency": cur,
             "revenue_ttm": rev, "revenue_basis": rev_level_basis, "revenue_ttm_prior": rev_p,
             "revenue_growth_basis": rev_basis if rev_p is not None else None,
             "revenue_growth_pct": None if rev_now is None or not rev_p else round((rev_now / rev_p - 1) * 100, 1),
@@ -466,13 +472,13 @@ def yahoo_fundamentals(raw, as_of):
 def fetch_yahoo_fundamentals(symbols, as_of, cache, pause=0.3, a=None):
     out = {}
     for k, sym in enumerate(symbols):
-        raw = cache.get("yfund2", sym) if cache else None
+        raw = cache.get("yfund3", sym) if cache else None
         if raw is None:
             try:
                 txt = scan.yahoo_get(yf_path(sym))
                 raw = {"%s|%s" % key: v for key, v in parse_yf(txt).items()}
                 if cache:
-                    cache.put("yfund2", sym, raw)
+                    cache.put("yfund3", sym, raw)
             except (scan.ScanError, ValueError, KeyError) as e:
                 out[sym] = {"status": "error", "source": SOURCE_YAHOO_FUND, "error": str(e)}
                 continue
@@ -528,11 +534,15 @@ def valuation(close, fund, file_row):
     fund = fund if (fund or {}).get("status") == "ok" else {}
     out = {}
     sh, ni, fcf = fund.get("shares"), fund.get("net_income_ttm"), fund.get("fcf_ttm")
+    cur = fund.get("currency")
+    if fund and cur not in ("USD", None) or (fund.get("source") == SOURCE_YAHOO_FUND and cur is None):
+        sh = None      # the price is in USD: another reporting currency (and an ADR ratio) is not converted
     mcap = close * sh if sh else None
     out["market_cap"] = mcap
     out["market_cap_basis"] = ("close x %s shares (%s)" % (fund.get("source"), fund.get("shares_date"))) if sh else None
     out["pe_ttm"] = mcap / ni if mcap and ni and ni > 0 else None
     out["pe_ttm_note"] = ("market cap / net income %s" % (fund.get("net_income_basis") or "")) if out["pe_ttm"] else (
+        "n/a (reports in %s; no FX or ADR ratio is assumed)" % cur if cur not in ("USD", None) else
         "n/a (net loss)" if ni is not None and ni <= 0 else "n/a")
     out["p_fcf"] = mcap / fcf if mcap and fcf and fcf > 0 else None
     f = file_row or {}
