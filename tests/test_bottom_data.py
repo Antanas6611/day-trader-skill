@@ -1,0 +1,229 @@
+import datetime
+import json
+import os
+import tempfile
+import unittest
+
+from _load import load
+
+bottom = load("trader-scanner", "bottom")
+scan = bottom.scan
+bd = bottom.bd
+bd.scan = scan
+br = load("trader-scanner", "bottom_research")
+br.scan, br.bottom = scan, bottom
+D = datetime.date
+
+from test_bottom import walk, fall_then_turn  # noqa: E402
+
+
+class Classify(unittest.TestCase):
+    def test_classes(self):
+        self.assertEqual(bd.classify("ETF", None, None), "etf")
+        self.assertEqual(bd.classify("EQUITY", "Real Estate", "REIT\u2014Mortgage"), "reit")
+        self.assertEqual(bd.classify("EQUITY", "Real Estate", "REIT - Industrial"), "reit")
+        self.assertEqual(bd.classify("EQUITY", "Technology", "Software\u2014Application"), "common")
+        self.assertEqual(bd.classify("EQUITY", "Financial Services", "Shell Companies"), "spac")
+        self.assertEqual(bd.classify("MUTUALFUND", None, None), "fund")
+        self.assertEqual(bd.classify(None, None, None), "unknown")   # never guessed
+
+
+class Deals(unittest.TestCase):
+    def items(self, *titles):
+        return [{"title": t, "summary": "", "time": "2026-12-%02dT10:00" % (k + 1)} for k, t in enumerate(titles)]
+
+    def test_target_named_with_a_price(self):
+        d = bd.find_deal("BILL", "BILL Holdings, Inc.", self.items(
+            "BILL to be acquired by TPG and Corpay for $63.25 per share in cash"))
+        self.assertEqual(d["status"], "announced")
+        self.assertEqual(d["price"], 63.25)
+
+    def test_buyer_is_not_the_target(self):
+        # the company named first is the buyer: not a deal FOR this stock
+        self.assertIsNone(bd.find_deal("APP", "AppLovin Corporation", self.items(
+            "AppLovin to Acquire Criteo in $1.5 Billion All-Cash Deal")))
+        d = bd.find_deal("CRTO", "Criteo S.A.", self.items("AppLovin to Acquire Criteo in $1.5 Billion All-Cash Deal"))
+        self.assertEqual(d["status"], "announced")
+        self.assertIsNone(d["price"])           # $1.5 billion is not a per-share price
+
+    def test_withdrawn_newest_decides(self):
+        d = bd.find_deal("GFI", "Gold Fields Limited", self.items(
+            "Northern Star bid for Gold Fields", "Gold Fields withdraws its proposed acquisition offer"))
+        self.assertIsNotNone(d)
+        self.assertEqual(d["status"], "withdrawn")
+
+    def test_unrelated_headlines(self):
+        self.assertIsNone(bd.find_deal("IAG", "IAMGOLD Corporation", self.items(
+            "IAMGOLD reserves up 93%", "Gold miners rally as bullion rebounds")))
+
+    def test_rss_parse(self):
+        xml = ("<rss><channel><item><title>X to be acquired</title><description>for $10.00 per share</description>"
+               "<pubDate>Tue, 22 Dec 2026 14:05:00 +0000</pubDate></item></channel></rss>")
+        it = bd.parse_rss(xml)
+        self.assertEqual(it, [{"title": "X to be acquired", "summary": "for $10.00 per share",
+                               "time": "2026-12-22T14:05"}])
+
+
+class Dividends(unittest.TestCase):
+    def bars(self, closes, start=D(2026, 1, 5)):
+        out, d = [], start
+        for c in closes:
+            while not scan.session(d):
+                d += datetime.timedelta(days=1)
+            out.append({"date": d, "o": c, "h": c, "l": c, "c": c, "v": 1000000})
+            d += datetime.timedelta(days=1)
+        return out
+
+    def test_factor_matches_yahoo_formula(self):
+        b = self.bars([10, 10, 10, 9, 9])
+        ex = b[3]["date"].isoformat()
+        f = bd.total_return_factors(b, [(ex, 1.0)])
+        self.assertEqual(f[3:], [1.0, 1.0])
+        for x in f[:3]:
+            self.assertAlmostEqual(x, 0.9)      # 1 - 1.0 / 10
+
+    def test_price_drop_that_is_only_a_dividend(self):
+        b = self.bars([10, 10, 10, 9, 9])
+        e = bd.dividend_effect(b, [(b[3]["date"].isoformat(), 1.0)], 756)
+        self.assertAlmostEqual(e["drawdown_price_pct"], 10.0)
+        self.assertAlmostEqual(e["drawdown_total_return_pct"], 0.0)
+        self.assertEqual(e["dividend_count_since_high"], 1)
+
+    def test_no_dividends(self):
+        b = self.bars([10, 12, 8])
+        e = bd.dividend_effect(b, [], 756)
+        self.assertEqual(e["dividend_effect_pts"], 0.0)
+
+    def test_events_parse(self):
+        txt = json.dumps({"chart": {"result": [{"events": {
+            "dividends": {"1": {"date": 1700000000, "amount": 0.36}},
+            "splits": {"2": {"date": 1649165400, "numerator": 1.0, "denominator": 4.0, "splitRatio": "1:4"}}}}]}})
+        divs, splits = bd.parse_events(txt)
+        self.assertEqual(divs, [("2023-11-14", 0.36)])
+        self.assertEqual(splits[0][1], "1:4")
+
+
+def yf_doc(series):
+    return json.dumps({"timeseries": {"result": [
+        {"meta": {"type": [k]}, k: [{"asOfDate": d, "reportedValue": {"raw": v}} for d, v in pts]}
+        for k, pts in series.items()]}})
+
+
+QE = ["2025-03-31", "2025-06-30", "2025-09-30", "2025-12-31", "2026-03-31", "2026-06-30", "2026-09-30"]
+
+
+class YahooFundamentals(unittest.TestCase):
+    def raw(self, **extra):
+        s = {"quarterlyTotalRevenue": list(zip(QE, [100, 100, 100, 100, 90, 90, 90])),
+             "quarterlyNetIncomeCommonStockholders": list(zip(QE, [5, 5, 5, -1, -2, -3, -4])),
+             "quarterlyFreeCashFlow": list(zip(QE, [3, 3, 3, 3, 3, 3, 3])),
+             "quarterlyTotalDebt": list(zip(QE, [50, 50, 60, 60, 60, 70, 80])),
+             "quarterlyCashAndCashEquivalents": list(zip(QE, [20] * 7))}
+        s.update(extra)
+        return bd.parse_yf(yf_doc(s))
+
+    def test_ttm_flags_and_source(self):
+        f = bd.yahoo_fundamentals(self.raw(), D(2026, 12, 23))
+        self.assertEqual(f["source"], bd.SOURCE_YAHOO_FUND)
+        self.assertEqual(f["revenue_ttm"], 370)               # 100 + 90 + 90 + 90
+        self.assertEqual(f["revenue_basis"], "TTM to 2026-09-30")
+        self.assertEqual(f["net_income_ttm"], -10)
+        self.assertEqual(f["debt"], 80)
+        self.assertEqual(f["debt_date"], "2026-09-30")
+        self.assertEqual(f["debt_year_ago"], 60)
+        self.assertEqual(f["net_cash"], -60)
+        self.assertIn("net_loss", f["flags"])
+        self.assertIn("debt_up", f["flags"])
+        self.assertIn("revenue_down", f["missing"])           # 7 quarters: no year-ago TTM, no fiscal years
+        self.assertIsNone(f["revenue_growth_pct"])
+        self.assertEqual(f["latest_vs_year_ago_q"]["revenue"], False)   # 90 vs 100
+
+    def test_point_in_time(self):
+        f = bd.yahoo_fundamentals(self.raw(), D(2026, 7, 1))   # Q3 2026 is not out yet
+        self.assertEqual(f["debt_date"], "2026-06-30")
+        self.assertEqual(f["revenue_ttm"], 380)              # Q3 2025 .. Q2 2026: 100 + 100 + 90 + 90
+
+    def test_annual_fallback_for_growth(self):
+        f = bd.yahoo_fundamentals(self.raw(annualTotalRevenue=[("2024-12-31", 400), ("2025-12-31", 400)]),
+                                  D(2026, 12, 23))
+        self.assertEqual(f["revenue_growth_pct"], 0.0)
+        self.assertIn("fiscal year to 2025-12-31", f["revenue_growth_basis"])
+
+    def test_nothing_is_invented(self):
+        f = bd.yahoo_fundamentals({}, D(2026, 12, 23))
+        for k in ("revenue_ttm", "net_income_ttm", "fcf_ttm", "debt", "cash", "net_cash"):
+            self.assertIsNone(f[k])
+        self.assertEqual(f["flags"], [])
+        self.assertEqual(sorted(f["missing"]), sorted(k for k, _ in bottom.FLAGS))
+
+    def test_gap_in_quarters_is_no_ttm(self):
+        raw = bd.parse_yf(yf_doc({"quarterlyTotalRevenue": [("2025-03-31", 1), ("2025-09-30", 1),
+                                                            ("2025-12-31", 1), ("2026-03-31", 1)]}))
+        self.assertIsNone(bd.yahoo_fundamentals(raw, D(2026, 12, 23))["revenue_ttm"])
+
+
+class Research(unittest.TestCase):
+    def charts(self):
+        return {"AAA": fall_then_turn(), "BBB": walk(700, seed=3), "CCC": walk(700, seed=9, drift=-0.001)}
+
+    def spy(self):
+        return walk(700, seed=1, drift=0.0003)
+
+    def test_no_future_bar_changes_past_trades(self):
+        prof = bottom.load_profile(None)
+        ch = self.charts()
+        a = br.research(ch, self.spy(), prof, (5, 20), D(2022, 6, 1), 0, 0)
+        cut = {k: v[:650] for k, v in ch.items()}
+        b = br.research(cut, self.spy(), prof, (5, 20), D(2022, 6, 1), 0, 0)   # SPY's regime is past-only
+        for r in a:
+            # every trade of the shorter run is in the longer one (the same signal, entry and exit)
+            self.assertTrue(set(b[r]) <= set(a[r]), r)
+
+    def test_trade_stats(self):
+        s = br.stats([0.10, -0.05, 0.02], [-0.06, -0.08, -0.01], [0.12, 0.01, 0.03], 0.2)
+        self.assertEqual(s["n"], 3)
+        self.assertAlmostEqual(s["mean_pct"], round(100 * (0.07 - 0.006) / 3, 2))
+        self.assertEqual(s["median_pct"], 1.8)
+        self.assertEqual(s["win_pct"], 66.7)
+        self.assertIsNone(br.stats([], [], [], 0.2))
+
+    def test_one_trade_at_a_time(self):
+        prof = bottom.load_profile(None)
+        tr = br.research({"AAA": fall_then_turn()}, self.spy(), prof, (20,), None, 0, 0)
+        days = tr["all_liquid_days"]
+        self.assertTrue(len(days) > 0)
+        # all_liquid_days fires every day: trades are 20 sessions apart, never overlapping
+        n_bars = len(fall_then_turn())
+        self.assertLessEqual(len(days), n_bars // 20 + 1)
+
+
+class CliExtra(unittest.TestCase):
+    def test_offline_profiles_mark_deals_and_classes(self):
+        from test_bottom import run, BOTTOM_V8
+        tmp = tempfile.mkdtemp()
+        for sym, cls_args, heads in (
+                ("IAG", ("EQUITY", "Basic Materials", "Gold"), []),
+                ("CHWY", ("EQUITY", "Consumer Cyclical", "Internet Retail"),
+                 [{"title": "Chewy to be acquired by Example Corp for $40.00 per share", "summary": "",
+                   "time": "2026-12-22T10:00"}])):
+            doc = {"symbol": sym, "quote_type": cls_args[0], "sector": cls_args[1], "industry": cls_args[2],
+                   "longname": {"IAG": "IAMGOLD Corporation", "CHWY": "Chewy, Inc."}[sym],
+                   "headlines": heads, "errors": [], "class": bd.classify(*cls_args)}
+            with open(os.path.join(tmp, sym + ".json"), "w") as fh:
+                json.dump(doc, fh)
+        out = os.path.join(tmp, "bottom.json")
+        code, text, err = run(["bottom", "--daily-offline", BOTTOM_V8, "--offline", BOTTOM_V8, "--now",
+                               "2026-12-24 05:00", "--out", out, "--extra-offline", tmp, "--config",
+                               os.path.join(tmp, "none.json")])
+        doc = json.load(open(out))
+        self.assertEqual([r["symbol"] for r in doc["deals"]], ["CHWY"])
+        self.assertEqual(doc["deals"][0]["deal"]["price"], 40.0)
+        self.assertNotIn("CHWY", [r["symbol"] for r in doc["hits"]])
+        iag = next(r for r in doc["hits"] if r["symbol"] == "IAG")
+        self.assertEqual(iag["security_class"], "common")
+        self.assertIn("PENDING DEAL", text)
+        self.assertIn("[CHWY](https://finviz.com/quote.ashx?t=CHWY)", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

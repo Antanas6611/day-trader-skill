@@ -131,6 +131,7 @@ python3 trader-scanner/scan.py daily                                   # pre-mar
 python3 trader-scanner/scan.py orb --at 10:15                          # opening-range breakouts so far
 python3 trader-scanner/scan.py swing                                   # 2 to 5 day swing setups -> trader/swing.json
 python3 trader-scanner/scan.py bottom                                  # BOTTOM_REVERSAL, holds up to 5 months -> trader/bottom.json
+python3 trader-scanner/scan.py bottom-research                         # BOTTOM_REVERSAL refinements as trades: costs, MAE/MFE, regimes, train vs test
 python3 trader-scanner/scan.py report                                  # swing + bottom top 10 -> trader/report.md
 python3 trader-news/news.py --tickers TSLA --hours 12                  # headlines, 8-Ks, today's move
 python3 trader-entry/entry.py check TSLA --setup orb                   # waiting / triggered / expired

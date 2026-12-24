@@ -45,6 +45,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import scan  # noqa: E402
+import bottom_data as bd  # noqa: E402
 
 BOTTOM_PROFILE = {
     "name": "trial",
@@ -494,7 +495,7 @@ def fetch_fundamentals(symbols, as_of, ua, cache_dir, a=None, offline=None):
             continue
         try:
             cf = fetch.json(facts.FACTS_URL % cik, "companyfacts-CIK%s.json" % cik)
-            row = dict(fundamentals_from(cf, as_of), status="ok", cik=cik, name=hit[1])
+            row = dict(fundamentals_from(cf, as_of), status="ok", cik=cik, name=hit[1], source="SEC XBRL company facts")
         except facts.FactsError as e:
             row = {"status": "error", "error": str(e), "cik": cik}
         out[sym] = row
@@ -536,11 +537,15 @@ def rank(rows):
         return (-len(r["signals"]), flags if ok else 0, missing, -rr, -r["dollar_volume"], r["symbol"])
     # with no fundamentals for anyone, the fundamentals keys are equal for all and drop out
     rows.sort(key=key)
-    keep = [r for r in rows if r.get("pm_status") != "invalidated"]
-    out = [r for r in rows if r.get("pm_status") == "invalidated"]
+    keep = [r for r in rows if r.get("pm_status") != "invalidated" and not r.get("deal_blocked")]
+    out = [r for r in rows if r.get("pm_status") == "invalidated" and not r.get("deal_blocked")]
     for k, r in enumerate(keep, 1):
         r["rank"] = k
     return keep, out
+
+
+def deals_apart(rows):
+    return [r for r in rows if r.get("deal_blocked")]
 
 
 def _pm(rows, data, day, cutoff, prof):
@@ -574,6 +579,9 @@ def fund_cell(fu):
     if not fu:
         return "n/a"
     st = fu.get("status")
+    if st == "no_data":
+        return "n/a (no SEC User-Agent; Yahoo has no numbers)" if fu.get("sec_status") == "no_user_agent" \
+            else "n/a (Yahoo has no numbers)"
     if st != "ok":
         return {"no_user_agent": "n/a (no SEC User-Agent)", "no_cik": "n/a (no SEC CIK)"}.get(
             st, "n/a (%s)" % (fu.get("error") or st)[:60])
@@ -581,22 +589,93 @@ def fund_cell(fu):
     parts = ["rev %s%s" % (_m(fu["revenue_ttm"]), "" if g is None else " (%+.1f%%)" % g),
              "NI %s" % _m(fu["net_income_ttm"]), "FCF %s" % _m(fu["fcf_ttm"]),
              "debt %s" % _m(fu["debt"]), "cash %s" % _m(fu["cash"])]
+    src = "SEC" if fu.get("source", "").startswith("SEC") else "Yahoo"
+    parts.append("%s, to %s" % (src, fu.get("period_end") or "n/a"))
     fl = ", ".join(dict(FLAGS)[f] for f in fu["flags"]) or "no red flag"
     if fu["missing"]:
         fl += "; missing: " + ", ".join(fu["missing"])
     return "; ".join(parts) + " [" + fl + "]"
 
 
+def _count(rows, key):
+    out = {}
+    for r in rows:
+        out[r.get(key) or "unknown"] = out.get(r.get(key) or "unknown", 0) + 1
+    return out
+
+
+def _enrich(rows, ddata, now, last, a, prof):
+    """Class, pending deals, dividends and splits, and Yahoo fundamentals when SEC gave none. Marks, never drops
+    (a pending deal is listed apart); whatever a source does not give stays None."""
+    bd.scan = scan
+    offline = bool(a.offline)
+    cache = None if (a.no_cache or offline) else bd.DayCache(a.cache_dir, last.isoformat())
+    need_yf = [r["symbol"] for r in rows if (r.get("fundamentals") or {}).get("status") != "ok"]
+    yf = {} if offline else bd.fetch_yahoo_fundamentals(need_yf, last, cache, a.pause, a)
+    for k, r in enumerate(rows):
+        sym = r["symbol"]
+        prof_doc = bd.profile_and_news(sym, cache, a.pause, offline=a.extra_offline) if (
+            a.extra_offline or not offline) else {"class": "unknown", "longname": None, "headlines": [],
+                                                  "errors": ["offline: not checked"]}
+        r["security_class"] = prof_doc.get("class") or "unknown"
+        r["name"] = prof_doc.get("longname")
+        r["industry"] = prof_doc.get("industry")
+        deal = bd.find_deal(sym, prof_doc.get("longname"), prof_doc.get("headlines") or [])
+        r["deal"] = deal
+        r["deal_blocked"] = bool(deal and deal["status"] == "announced")
+        if deal and deal.get("price"):
+            r["deal_upside_pct"] = round((deal["price"] / r["close"] - 1) * 100, 2)
+        r["profile_errors"] = prof_doc.get("errors") or []
+        if offline:
+            ev = prof_doc.get("events") or {"dividends": [], "splits": [], "error": "offline: not checked"}
+        else:
+            ev = bd.events(sym, cache)
+        r["splits"] = ev.get("splits") or []
+        if ev.get("error"):
+            r["dividend_check"] = None
+            r["dividend_error"] = ev["error"]
+        else:
+            bars = scan.daily_bars(ddata[sym], now) if sym in ddata else None
+            r["dividend_check"] = bd.dividend_effect(bars, [tuple(d) for d in ev["dividends"]],
+                                                     int(prof["drawdown"]["lookback_sessions"])) if bars else None
+        if (r.get("fundamentals") or {}).get("status") != "ok" and sym in yf:
+            sec = r.get("fundamentals") or {}
+            r["fundamentals"] = dict(yf[sym], sec_status=sec.get("status"))
+        if a is not None and (k + 1) % 50 == 0:
+            scan.progress(a, "  class, deals, dividends: %d of %d" % (k + 1, len(rows)))
+
+
+def deal_table(rows, plain=False):
+    hdr = ["Ticker", "Close", "Deal price", "Upside to deal", "Newest headline"]
+    body = []
+    for r in rows:
+        d = r["deal"]
+        ev = d["evidence"][0]
+        body.append((scan.ticker_link(r["symbol"]), scan.money(r["close"]),
+                     scan.money(d["price"]) if d.get("price") else "n/a (not in the headlines)",
+                     "%+.1f%%" % r["deal_upside_pct"] if r.get("deal_upside_pct") is not None else "n/a",
+                     "%s %s" % ((ev.get("time") or "")[:10], ev["title"][:90].replace("|", "/"))))
+    if plain:
+        return ["  " + "  ".join(str(c) for c in b) for b in body]
+    return scan.md_table(hdr, body)
+
+
 def table(rows, plain=False):
-    hdr = ["#", "Ticker", "Close", "Drawdown", "Base low (weeks ago)", "Signs", "Targets", "Invalidation", "R:R",
-           "Pre-market", "Fundamentals"]
+    hdr = ["#", "Ticker", "Class", "Close", "Drawdown (with div.)", "Base low (weeks ago)", "Signs", "Targets",
+           "Invalidation", "R:R", "Pre-market", "Fundamentals"]
     body = []
     for r in rows:
         tg = ", ".join("%s (%+.1f%%)" % (scan._p(t), p) for t, p in zip(r["targets"], r["target_pct"])) or "n/a"
         pm = ("%s %+.2f%% %s" % (scan.money(r["pm_price"]), r["gap_pct"], r["pm_status"])
               if r.get("pm_price") is not None else r.get("pm_status", "not_checked"))
-        body.append((r.get("rank") or "-", scan.ticker_link(r["symbol"]), scan.money(r["close"]),
-                     "-%.1f%%" % r["drawdown_pct"], "%s (%.1f)" % (scan._p(r["base_low"]), r["weeks_since_low"]),
+        dc = r.get("dividend_check")
+        dd = "-%.1f%%" % r["drawdown_pct"]
+        if dc and dc["dividend_effect_pts"] >= 0.05:
+            dd += " (-%.1f%%)" % dc["drawdown_total_return_pct"]
+        elif dc is None and "dividend_check" in r:
+            dd += " (div. n/a)"
+        body.append((r.get("rank") or "-", scan.ticker_link(r["symbol"]), r.get("security_class", "n/a"),
+                     scan.money(r["close"]), dd, "%s (%.1f)" % (scan._p(r["base_low"]), r["weeks_since_low"]),
                      "%d: %s" % (len(r["signals"]), ", ".join(SIGNAL_LABEL[s] for s in r["signals"])), tg,
                      "%s (%.1f%%)" % (scan._p(r["invalidation_level"]), r["to_invalidation_pct"]),
                      "n/a" if r["reward_risk"] is None else "%.2f" % r["reward_risk"], pm,
@@ -673,6 +752,7 @@ def cmd_bottom(a):
         if rows else {}
     for r in rows:
         r["fundamentals"] = fund.get(r["symbol"])
+    _enrich(rows, ddata, now, last, a, prof)
     # pre-market (stage 3), as in swing
     day, cutoff, pm_note, pmdata = None, None, "", None
     try:
@@ -696,7 +776,9 @@ def cmd_bottom(a):
             pmdata = None
     _pm(rows, pmdata, day, cutoff, prof)
     hits, invalidated = rank(rows)
-    fund_ok = sum(1 for r in rows if (r.get("fundamentals") or {}).get("status") == "ok")
+    deals = deals_apart(rows)
+    fund_ok = sum(1 for r in rows if (r.get("fundamentals") or {}).get("status") == "ok"
+                  and (r.get("fundamentals") or {}).get("source") != bd.SOURCE_YAHOO_FUND)
     doc = {"created_by": "trader-scanner", "created_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "mode": "bottom",
            "category": "BOTTOM_REVERSAL", "last_session": last.isoformat(),
            "as_of": "daily bars through %s close%s" % (last, ("; pre-market %s %s ET" % (
@@ -709,7 +791,10 @@ def cmd_bottom(a):
            "source": "yahoo spark 1d 1y (stage 1), v8 chart 1d %s (stage 2), SEC XBRL company facts, "
                      "spark 5m includePrePost (pre-market)" % a.range,
            "profile": prof, "filters": {"min_price": a.min_price, "min_volume": a.min_volume},
-           "rank_rule": RANK_RULE, "note": NOTE + " Long only.", "hits": hits, "invalidated": invalidated}
+           "rank_rule": RANK_RULE, "note": NOTE + " Long only.", "hits": hits, "invalidated": invalidated,
+           "deals": deals, "classes": _count(rows, "security_class"),
+           "dividend_note": "drawdowns are price only (split-adjusted, dividends not added back); "
+                            "drawdown_total_return_pct adds the dividends back"}
     if not a.no_write:
         scan.write_json(a.out, doc)
     if a.json:
@@ -732,8 +817,10 @@ def cmd_bottom(a):
         else "", len(rows)))
     if stopped:
         print("PARTIAL: %d charts not checked (Yahoo kept answering 429)." % len(stopped))
-    print("Fundamentals: %s." % ("%d of %d from SEC XBRL (shown and flagged, never a filter)" % (fund_ok, len(rows))
-                                 if ua or a.sec_offline else doc["fundamentals_note"]))
+    print("Fundamentals: %d of %d from SEC XBRL, %d from Yahoo (fallback); shown and flagged, never a filter.%s" % (
+        fund_ok, len(rows), sum(1 for r in rows if (r.get("fundamentals") or {}).get("source") == bd.SOURCE_YAHOO_FUND
+                                and r["fundamentals"].get("status") == "ok"),
+        "" if ua or a.sec_offline else " " + doc["fundamentals_note"] + "."))
     print("Pre-market: %s." % ("at %s ET" % cutoff.strftime("%H:%M") if pmdata is not None else
                                "not checked: " + (pm_note or "nothing to check")))
     print("Order: %s." % RANK_RULE)
@@ -747,6 +834,13 @@ def cmd_bottom(a):
     if invalidated:
         print("INVALIDATED in the pre-market (under the base low), listed apart:")
         print("\n".join(table(invalidated[:a.show], a.plain)))
+    if deals:
+        print("PENDING DEAL (an announced acquisition or merger in the headlines; the deal price caps the upside), "
+              "listed apart:")
+        print("\n".join(deal_table(deals, a.plain)))
+    print("Classes: %s. Pending deals listed apart: %d. Dividends: drawdown is price only; the Div column shows "
+          "the drawdown with dividends added back." % (", ".join("%s %d" % kv for kv in sorted(doc["classes"].items())),
+                                                       len(deals)))
     if not a.no_write:
         print("Wrote %s (mode bottom, %d hits, %d invalidated). trader/swing.json and trader/watchlist.json are "
               "not touched." % (a.out, len(hits), len(invalidated)))
@@ -945,6 +1039,9 @@ def cmd_report(a):
             lines += scan.md_table(["#", "Ticker", "Close", "Trigger", "Invalidation", "Pre-market", "Setups"], body)
         else:
             lines += table(hits)
+            if doc.get("deals"):
+                lines += ["", "Pending deals, listed apart (the deal price caps the upside):", ""]
+                lines += deal_table(doc["deals"])
         lines += ["### TOP 3", "", "(Claude: after /trader-news and the filings for the top 10.)", ""]
     text = "\n".join(lines)
     if not a.no_write:
@@ -971,6 +1068,14 @@ def add_parsers(sub, common, swing_common):
     p.add_argument("--user-agent", help="SEC User-Agent (default: SEC_USER_AGENT or sec_user_agent in the config)")
     p.add_argument("--config", default="trader/config.json")
     p.add_argument("--at", help="cut the pre-market clock at this New York time, HH:MM")
+    p.add_argument("--extra-offline", metavar="DIR", help="SYM.json profiles (class, headlines, events) for replays")
+    p = sub.add_parser("bottom-research", help="BOTTOM_REVERSAL refinements: trade-level walk-forward with costs, "
+                                               "MAE/MFE, market regimes, train vs test")
+    common(p, 5.0, 1000000)
+    swing_common(p)
+    p.set_defaults(out="trader/bottom-research.json", range="10y")
+    p.add_argument("--horizons", default="5,20,60,105")
+    p.add_argument("--split", default=DEFAULT_SPLIT)
     p = sub.add_parser("bottom-history", help="BOTTOM_REVERSAL walk-forward: every grid variant, train vs test")
     common(p, 5.0, 1000000)
     swing_common(p)
@@ -984,4 +1089,7 @@ def add_parsers(sub, common, swing_common):
     p.add_argument("--top", type=int, default=10)
     p.add_argument("--out", default="trader/report.md")
     p.add_argument("--no-write", action="store_true")
-    return {"bottom": cmd_bottom, "bottom-history": cmd_history, "report": cmd_report}
+    import bottom_research as br
+    br.scan, br.bottom = scan, sys.modules[__name__]
+    return {"bottom": cmd_bottom, "bottom-history": cmd_history, "report": cmd_report,
+            "bottom-research": br.cmd_research}

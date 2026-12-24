@@ -23,7 +23,7 @@ description: >-
   candidates", "daily report",
   "build my watchlist", "what should I
   look at today", or at the start of a trading day before /trader-news.
-argument-hint: "[universe | daily | premarket | orb | swing | swing-history | bottom | bottom-history | report] [--at HH:MM]"
+argument-hint: "[universe | daily | premarket | orb | swing | swing-history | bottom | bottom-history | bottom-research | report] [--at HH:MM]"
 ---
 
 # trader-scanner
@@ -51,6 +51,7 @@ python3 "${CLAUDE_SKILL_DIR}/scan.py" swing-history --limit 500      # walk-forw
 python3 "${CLAUDE_SKILL_DIR}/scan.py" bottom                         # BOTTOM_REVERSAL, holds up to 5 months -> trader/bottom.json
 python3 "${CLAUDE_SKILL_DIR}/scan.py" bottom --drawdown-pct 40 --stabilization-weeks 2
 python3 "${CLAUDE_SKILL_DIR}/scan.py" bottom-history                 # every grid variant, train vs test -> trader/bottom-history.json
+python3 "${CLAUDE_SKILL_DIR}/scan.py" bottom-research                # refinements: trades, costs, MAE/MFE, regimes -> trader/bottom-research.json
 python3 "${CLAUDE_SKILL_DIR}/scan.py" report                         # swing + bottom top 10 -> trader/report.md
 ```
 
@@ -72,6 +73,8 @@ reason is one plain line).
 | `trader/swing-history.json` | written by `swing-history`: counts of which level came first |
 | `trader/bottom.json` | written by `bottom` only (never swing.json or watchlist.json): `hits[]` and `invalidated[]` |
 | `trader/bottom-history.json` | written by `bottom-history`: every grid variant, train and test, every horizon |
+| `trader/bottom-research.json` | written by `bottom-research`: per rule, period (train/test), market (SPY above/below its 200-day average) and horizon: trades, win %, mean and median net return, MAE, MFE, profit factor, at 0, 0.2 and 0.5 % round-trip costs |
+| `trader/cache/profile/`, `events/`, `yfund/` | `bottom`'s per-day Yahoo search + RSS (class, headlines), dividends and splits, fundamentals |
 | `trader/report.md` | written by `report`: the swing and bottom top 10 tables, TOP 3 sections for Claude |
 | `trader/config.json` | `sec_user_agent` ("Your Name you@example.com", your real name and email) for `bottom`'s fundamentals; the placeholder counts as none |
 | `trader/cache/` | swing's daily data, one file per request, keyed by the last complete session |
@@ -329,9 +332,26 @@ code; every number is a key of `BOTTOM_PROFILE` ("trial", override with
    (operating cash flow minus capex), debt vs a year earlier, cash. Red flags
    (revenue down, net loss, FCF negative, debt up) are shown and used in the
    order, never to drop a chart. Missing numbers say n/a.
-5. Pre-market state (4:05-9:30 AM ET), as in swing; a pre-market price under
+   When SEC gives nothing (no User-Agent, no CIK, a foreign filer), Yahoo's
+   fundamentals-timeseries fills in: TTM from 4 consecutive quarters, growth
+   against the TTM a year earlier or else the last two fiscal years, the latest
+   quarter against the same quarter a year earlier. Every row names its source
+   and period end (`fundamentals.source`, `*_basis`, `*_date`).
+5. Marks, never silent drops (`bottom_data.py`, Yahoo search + RSS headlines,
+   cached per day): `security_class` (common, reit, etf, fund, spac, other,
+   unknown, from Yahoo's quote type and industry); a pending acquisition or
+   merger when a headline names this company as the one being bought
+   (`deal`, with the per-share price when a headline gives one and the upside
+   to it; a withdrawn or terminated deal stays in the list with its note).
+   Charts with an announced deal are listed apart (`deals[]`), not ranked.
+   Dividends and splits (Yahoo chart events): Yahoo's daily bars are split-
+   adjusted but not dividend-adjusted, so the drawdown is price only;
+   `dividend_check.drawdown_total_return_pct` adds the dividends paid since
+   the high back (Yahoo's adjusted-close formula) and the table shows it next
+   to the price drawdown.
+6. Pre-market state (4:05-9:30 AM ET), as in swing; a pre-market price under
    the base low is listed apart as invalidated.
-6. Order, no weighted score: most reversal signs, then fewest known red flags
+7. Order, no weighted score: most reversal signs, then fewest known red flags
    (then fewest missing), then largest reward:risk to target 1, then dollars
    traded. A bigger drawdown alone never ranks a chart higher.
 
@@ -345,6 +365,22 @@ the train period, the rest the test period: pick on train, check on test.
 Counts, not returns. Today's listed stocks only (delisted fallen stocks are
 missing, which flatters a bottom rule), signals overlap (episodes = first
 day of a run), fundamentals and the pre-market are not replayed.
+
+`bottom-research` tests refinements of the rule as trades: the signal at a
+session's close, entry at the next session's OPEN, exit at the close H
+sessions later (5, 20, 60, 105), one trade at a time per chart and rule.
+Per trade: net return after a 0, 0.2 or 0.5 % round trip, MAE (worst low)
+and MFE (best high) from the entry; per rule: trades, win %, mean and median,
+profit factor, by period (train / test at `--split`), by market (SPY above or
+below its 200-day average on the signal day) and by year. The refinements
+(grid values, not live rules until approved): monthly no new 36-month low in
+the last 2/3/6 months; monthly MACD(12,26,9) histogram below zero and rising;
+a weekly higher low; the end of a consolidation (this week's close above the
+high of the previous 13 or 26 weeks whose range is at most 25/35/50 %); a
+close through a resistance level with volume at least 1, 1.5 or 2 x the
+50-session average; the stock/SPY ratio above its 50- or 130-session
+average. "Fundamentals improving before the turn" is not testable: Yahoo
+keeps about 5 quarters and SEC point-in-time history needs the User-Agent.
 
 `report` writes `trader/report.md`: the swing top 10 and the BOTTOM_REVERSAL
 top 10, every ticker a Finviz link, and a TOP 3 section per category. Claude

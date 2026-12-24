@@ -1,0 +1,435 @@
+"""BOTTOM_REVERSAL data helpers: security class, pending deals, dividends and splits, and Yahoo
+fundamentals as the fallback when SEC has no User-Agent. Standard library only. Never makes a number up:
+whatever a source does not give stays None, and every number says where and for which period it came from.
+
+Sources (free, unofficial, can lag):
+  Yahoo search          /v1/finance/search?q=SYM          quoteType, sector, industry, 25 headlines
+  Yahoo RSS             feeds.finance.yahoo.com/rss/2.0/headline?s=SYM   20 headlines with summaries
+  Yahoo chart events    /v8/finance/chart/SYM?range=10y&interval=3mo&events=div,split
+  Yahoo fundamentals    /ws/fundamentals-timeseries/v1/finance/timeseries/SYM?type=...
+"""
+
+import datetime as _dt
+import html
+import json
+import os
+import re
+import time
+import urllib.request
+
+import scan  # noqa: E402  (bottom.py rebinds this to the running scan module)
+
+RSS = "https://feeds.finance.yahoo.com/rss/2.0/headline?s=%s&region=US&lang=en-US"
+SOURCE_YAHOO_FUND = "Yahoo fundamentals-timeseries"
+CLASSES = ("common", "reit", "etf", "fund", "spac", "other", "unknown")
+
+
+# ---------------------------------------------------------------- a small per-day cache
+
+class DayCache(object):
+    """One JSON file per (kind, symbol) and day under trader/cache/<kind>/. Errors are never stored."""
+
+    def __init__(self, folder, day, enabled=True):
+        self.folder, self.day, self.enabled = folder, day, enabled
+
+    def _f(self, kind, sym):
+        return os.path.join(self.folder, kind, "%s-%s.json" % (self.day, re.sub(r"[^A-Za-z0-9.-]", "_", sym)))
+
+    def get(self, kind, sym):
+        f = self._f(kind, sym)
+        if self.enabled and os.path.exists(f):
+            with open(f, encoding="utf-8") as fh:
+                return json.load(fh)
+        return None
+
+    def put(self, kind, sym, doc):
+        if not self.enabled:
+            return
+        f = self._f(kind, sym)
+        os.makedirs(os.path.dirname(f), exist_ok=True)
+        with open(f + ".tmp", "w", encoding="utf-8") as fh:
+            json.dump(doc, fh)
+        os.replace(f + ".tmp", f)
+
+
+def _get_text(url, timeout=30):
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read().decode("utf-8", "replace")
+
+
+# ---------------------------------------------------------------- security class
+
+def classify(quote_type, sector, industry, name=""):
+    """Pure. Yahoo's quoteType / sector / industry -> one of CLASSES."""
+    qt = (quote_type or "").upper()
+    ind = (industry or "").lower()
+    if qt == "ETF":
+        return "etf"
+    if qt in ("MUTUALFUND", "CLOSEDENDFUND"):
+        return "fund"
+    if qt not in ("EQUITY", ""):
+        return "other"
+    if not quote_type and not industry:
+        return "unknown"
+    if ind.startswith("reit") or " reit" in ind:
+        return "reit"
+    if "shell compan" in ind or re.search(r"\bacquisition corp", (name or "").lower()):
+        return "spac"
+    if "closed-end fund" in ind or ind == "asset management" and re.search(r"\bfund\b", (name or "").lower()):
+        return "fund"
+    return "common"
+
+
+# ---------------------------------------------------------------- pending deals
+
+_SUFFIX = re.compile(r"\b(inc|incorporated|corp|corporation|co|company|ltd|limited|plc|holdings?|group|sa|nv|ag|"
+                     r"the|class [a-c]|common stock|ordinary shares)\b\.?", re.I)
+_GENERIC = {"american", "first", "united", "national", "general", "global", "international", "new", "north",
+            "south", "west", "east", "capital", "financial", "energy", "bank", "royal"}
+_DEAL_TARGET = (r"(?:to acquire|acquires|acquiring|acquisition of|to buy|buys|agrees? to buy|purchase of|"
+                r"takeover (?:of|bid for)|bid for|offer for|buyout of|to take)\s+(?:\w+\s+){0,2}?(?:{n})\b")
+_DEAL_SELF = (r"\b(?:{n})\b[^.;:|]{0,80}?\b(?:to be acquired|agree[sd]? to be acquired|agrees? to (?:a )?sale|"
+              r"to go private|go[- ]private|take[- ]private|to be taken private|(?:enters?|entered) into (?:a )?"
+              r"(?:definitive )?(?:merger|acquisition) agreement|to merge with|agrees? to merge|proposed acquisition|"
+              r"shareholders? (?:approve|vote))")
+_WITHDRAWN = re.compile(r"\b(withdraw[sn]?|withdrew|terminat\w+|scrap\w*|abandon\w*|calls? off|walks? away|"
+                        r"rejects?|rejected)\b", re.I)
+_PRICE = re.compile(r"\$\s?(\d{1,4}(?:\.\d{1,2})?)\s*(?:per share|a share|/share|per-share|each)|"
+                    r"\$\s?(\d{1,4}(?:\.\d{1,2})?)(?=\s+(?:proofpoint |cash |all-cash )?(?:acquisition|buyout|"
+                    r"takeover|offer|deal))", re.I)
+
+
+def name_tokens(sym, longname):
+    """Words a headline may use for the company: the ticker and the name without its suffix."""
+    out = [re.escape(sym)]
+    base = _SUFFIX.sub(" ", (longname or "").replace(",", " ")).split()
+    if base:
+        if base[0].lower() not in _GENERIC and len(base[0]) >= 3:
+            out.append(re.escape(base[0]))
+        if len(base) >= 2:
+            out.append(re.escape(" ".join(base[:2])))
+    return out
+
+
+def find_deal(sym, longname, items):
+    """Pure. items = [{title, summary, time}] -> None or {status, price, evidence[]}.
+    A headline counts when it names this company as the one being bought; a withdrawn, rejected or
+    terminated deal headline is recorded as such. The newest relevant headline decides the status."""
+    n = "|".join(name_tokens(sym, longname))
+    t_re = re.compile(_DEAL_TARGET.replace("{n}", n), re.I)
+    s_re = re.compile(_DEAL_SELF.replace("{n}", n), re.I)
+    hits = []
+    for it in items:
+        text = "%s. %s" % (it.get("title") or "", it.get("summary") or "")
+        if not (t_re.search(text) or s_re.search(text)):
+            continue
+        prices = [float(a or b) for a, b in _PRICE.findall(text)]
+        hits.append({"time": it.get("time"), "title": (it.get("title") or "")[:160],
+                     "withdrawn": bool(_WITHDRAWN.search(it.get("title") or "")), "price": prices[0] if prices else None})
+    if not hits:
+        return None
+    hits.sort(key=lambda h: h["time"] or "", reverse=True)
+    price = next((h["price"] for h in hits if h["price"] is not None and not h["withdrawn"]), None)
+    return {"status": "withdrawn" if hits[0]["withdrawn"] else "announced", "price": price, "evidence": hits[:4]}
+
+
+def parse_rss(text):
+    out = []
+    for it in re.findall(r"<item>(.*?)</item>", text or "", re.S):
+        g = lambda tag: html.unescape(re.sub(r"<[^>]+>", "", (re.search(r"<%s>(.*?)</%s>" % (tag, tag), it, re.S)
+                                                             or [None, ""])[1])).strip()
+        pub = g("pubDate")
+        try:
+            t = _dt.datetime.strptime(pub[:25], "%a, %d %b %Y %H:%M:%S").strftime("%Y-%m-%dT%H:%M")
+        except ValueError:
+            t = None
+        out.append({"title": g("title"), "summary": g("description"), "time": t})
+    return out
+
+
+def parse_search(text):
+    """Yahoo search answer -> (first quote of the same symbol or None, [news items])."""
+    j = json.loads(text)
+    news = [{"title": n.get("title"), "summary": "", "time": _dt.datetime.fromtimestamp(
+        n["providerPublishTime"], _dt.timezone.utc).strftime("%Y-%m-%dT%H:%M") if n.get("providerPublishTime") else None}
+        for n in j.get("news") or []]
+    return (j.get("quotes") or []), news
+
+
+def profile_and_news(sym, cache, pause=0.3, offline=None):
+    """{quote_type, sector, industry, longname, class, headlines[], errors[]} for one symbol (cached per day)."""
+    hit = cache.get("profile", sym) if cache else None
+    if hit is not None:
+        return hit
+    doc = {"symbol": sym, "quote_type": None, "sector": None, "industry": None, "longname": None,
+           "headlines": [], "errors": []}
+    if offline:
+        f = os.path.join(offline, "%s.json" % sym)
+        if os.path.exists(f):
+            with open(f, encoding="utf-8") as fh:
+                return json.load(fh)
+        doc["errors"].append("offline: no profile file")
+        doc["class"] = "unknown"
+        return doc
+    try:
+        quotes, news = parse_search(scan.yahoo_get("/v1/finance/search?q=%s&quotesCount=5&newsCount=25"
+                                                   % scan.to_yahoo(sym)))
+        q = next((x for x in quotes if (x.get("symbol") or "").upper() == scan.to_yahoo(sym).upper()), None)
+        if q:
+            doc.update(quote_type=q.get("quoteType"), sector=q.get("sector"), industry=q.get("industry"),
+                       longname=q.get("longname") or q.get("shortname"))
+        doc["headlines"] += news
+    except (scan.ScanError, ValueError, KeyError) as e:
+        doc["errors"].append("search: %s" % e)
+    time.sleep(pause)
+    try:
+        doc["headlines"] += parse_rss(_get_text(RSS % scan.to_yahoo(sym)))
+    except Exception as e:  # noqa: BLE001  (one bad feed is a note, not a stop)
+        doc["errors"].append("rss: %s" % e)
+    doc["class"] = classify(doc["quote_type"], doc["sector"], doc["industry"], doc["longname"])
+    if cache and not doc["errors"]:
+        cache.put("profile", sym, doc)
+    return doc
+
+
+# ---------------------------------------------------------------- dividends and splits
+
+def parse_events(text):
+    r = json.loads(text)["chart"]["result"][0]
+    ev = r.get("events") or {}
+    day = lambda ts: _dt.datetime.fromtimestamp(int(ts), _dt.timezone.utc).date().isoformat()
+    divs = sorted((day(v["date"]), float(v["amount"])) for v in (ev.get("dividends") or {}).values())
+    splits = sorted((day(v["date"]), v.get("splitRatio") or "%s:%s" % (v.get("numerator"), v.get("denominator")),
+                     float(v.get("numerator") or 0), float(v.get("denominator") or 0))
+                    for v in (ev.get("splits") or {}).values())
+    return divs, splits
+
+
+def events(sym, cache, offline=None):
+    hit = cache.get("events", sym) if cache else None
+    if hit is not None:
+        return hit
+    doc = {"dividends": [], "splits": [], "error": None}
+    if offline:
+        doc["error"] = "offline: not checked"
+        return doc
+    try:
+        divs, splits = parse_events(scan.yahoo_get("/v8/finance/chart/%s?range=10y&interval=3mo&events=div,split"
+                                                   % scan.to_yahoo(sym)))
+        doc.update(dividends=divs, splits=splits)
+        if cache:
+            cache.put("events", sym, doc)
+    except (scan.ScanError, ValueError, KeyError, IndexError) as e:
+        doc["error"] = str(e)
+    return doc
+
+
+def total_return_factors(bars, dividends):
+    """Pure. Yahoo's dividend adjustment: bar i is multiplied by the product, over every ex-date after it,
+    of (1 - dividend / the close of the bar before that ex-date). Splits are already in Yahoo's bars."""
+    n = len(bars)
+    f = [1.0] * n
+    divs = sorted(dividends, reverse=True)       # newest first
+    k, mult = 0, 1.0
+    for i in range(n - 1, -1, -1):
+        f[i] = mult
+        prev_date = bars[i - 1]["date"].isoformat() if i > 0 else ""
+        while k < len(divs) and divs[k][0] > bars[i]["date"].isoformat():
+            k += 1                                # after the last bar: nothing to adjust
+        while k < len(divs) and prev_date < divs[k][0] <= bars[i]["date"].isoformat():
+            if i > 0 and bars[i - 1]["c"] > 0:
+                mult *= 1 - divs[k][1] / bars[i - 1]["c"]
+            k += 1
+    return f
+
+
+def dividend_effect(bars, dividends, lookback):
+    """Pure. -> {drawdown_price_pct, drawdown_total_return_pct, dividend_effect_pts, dividends_in_window}.
+    The price drawdown uses the bars as they are (split-adjusted); the total-return one also adds back
+    the dividends paid since, the way Yahoo's adjusted close does."""
+    n = len(bars)
+    lo = max(0, n - lookback)
+    win = bars[lo:]
+    hi_i = max(range(len(win)), key=lambda i: win[i]["h"])
+    close = win[-1]["c"]
+    f = total_return_factors(bars, dividends)
+    dd_p = (1 - close / win[hi_i]["h"]) * 100
+    hi_tr = max(b["h"] * f[lo + i] for i, b in enumerate(win))
+    dd_tr = (1 - close * f[-1] / hi_tr) * 100
+    paid = [d for d in dividends if d[0] > win[hi_i]["date"].isoformat()]
+    return {"drawdown_price_pct": round(dd_p, 2), "drawdown_total_return_pct": round(dd_tr, 2),
+            "dividend_effect_pts": round(dd_p - dd_tr, 2), "dividends_since_high": round(sum(d[1] for d in paid), 4),
+            "dividend_count_since_high": len(paid)}
+
+
+# ---------------------------------------------------------------- Yahoo fundamentals
+
+YF_TYPES = {
+    "revenue": ["TotalRevenue", "OperatingRevenue"],
+    "net_income": ["NetIncomeCommonStockholders", "NetIncome"],
+    "fcf": ["FreeCashFlow"],
+    "ocf": ["OperatingCashFlow"],
+    "debt": ["TotalDebt"],
+    "cash": ["CashAndCashEquivalents", "CashCashEquivalentsAndShortTermInvestments"],
+}
+FLOWS = ("revenue", "net_income", "fcf", "ocf")
+
+
+def yf_path(sym):
+    types = sorted({p + t for ts in YF_TYPES.values() for t in ts for p in ("quarterly", "annual")})
+    return ("/ws/fundamentals-timeseries/v1/finance/timeseries/%s?type=%s&period1=1420070400&period2=%d"
+            % (scan.to_yahoo(sym), ",".join(types), int(time.time()) + 86400 * 30))
+
+
+def parse_yf(text):
+    """-> {(freq, Type): [(period_end, value)] oldest first}."""
+    out = {}
+    for r in json.loads(text)["timeseries"]["result"] or []:
+        k = (r.get("meta") or {}).get("type", [None])[0]
+        if not k:
+            continue
+        freq = "quarterly" if k.startswith("quarterly") else "annual"
+        typ = k[len(freq):]
+        pts = sorted((x["asOfDate"], float(x["reportedValue"]["raw"])) for x in (r.get(k) or [])
+                     if x and x.get("reportedValue") and x["reportedValue"].get("raw") is not None)
+        if pts:
+            out[(freq, typ)] = pts
+    return out
+
+
+def _series(raw, key, freq):
+    for t in YF_TYPES[key]:
+        if raw.get((freq, t)):
+            return raw[(freq, t)], t
+    return [], None
+
+
+def _consecutive(pts, n):
+    """The last n quarterly points if they are consecutive quarters (75 to 105 days apart)."""
+    if len(pts) < n:
+        return None
+    last = pts[-n:]
+    for a, b in zip(last, last[1:]):
+        days = (_dt.date.fromisoformat(b[0]) - _dt.date.fromisoformat(a[0])).days
+        if not 75 <= days <= 105:
+            return None
+    return last
+
+
+def yahoo_fundamentals(raw, as_of):
+    """Pure. raw from parse_yf -> metrics with source and period, dynamics and flags.
+    Only periods ending on or before as_of are used. TTM = the last 4 consecutive quarters; its year-ago
+    comparison needs 8; otherwise the last two fiscal years are compared. Missing stays None."""
+    cut = as_of.isoformat()
+    raw = {k: [p for p in v if p[0] <= cut] for k, v in raw.items()}
+    m = {}
+    for key in YF_TYPES:
+        q, qt = _series(raw, key, "quarterly")
+        a, at = _series(raw, key, "annual")
+        e = {"source": SOURCE_YAHOO_FUND, "concept": qt or at, "quarters": q[-8:], "years": a[-4:]}
+        if key in FLOWS:
+            last4, last8 = _consecutive(q, 4), _consecutive(q, 8)
+            e["ttm"] = sum(v for _, v in last4) if last4 else None
+            e["ttm_period_end"] = last4[-1][0] if last4 else None
+            e["ttm_prior"] = sum(v for _, v in last8[:4]) if last8 else None
+            e["fy"] = a[-1][1] if a else None
+            e["fy_period_end"] = a[-1][0] if a else None
+            e["fy_prior"] = a[-2][1] if len(a) >= 2 else None
+            e["latest_q"] = q[-1] if q else None
+            yq = None
+            if q and len(q) >= 5:
+                d0 = _dt.date.fromisoformat(q[-1][0])
+                yq = next((p for p in q[:-1] if abs((d0 - _dt.date.fromisoformat(p[0])).days - 365) <= 15), None)
+            e["year_ago_q"] = yq
+        else:
+            e["latest"] = q[-1] if q else (a[-1] if a else None)
+            ago = None
+            if q:
+                d0 = _dt.date.fromisoformat(q[-1][0])
+                ago = next((p for p in q if abs((d0 - _dt.date.fromisoformat(p[0])).days - 365) <= 15), None)
+            if ago is None and len(a) >= 2 and e["latest"] and e["latest"][0] == a[-1][0]:
+                ago = a[-2]
+            e["year_ago"] = ago
+        m[key] = e
+
+    def trailing(key):
+        """TTM and its year-ago TTM; when the year-ago TTM is missing, the last two fiscal years."""
+        e = m[key]
+        if e["ttm"] is not None and e["ttm_prior"] is not None:
+            return e["ttm"], e["ttm_prior"], "TTM to %s vs the TTM a year earlier" % e["ttm_period_end"]
+        if e["fy"] is not None and e["fy_prior"] is not None:
+            return e["fy"], e["fy_prior"], "fiscal year to %s vs the year before" % e["fy_period_end"]
+        if e["ttm"] is not None:
+            return e["ttm"], None, "TTM to %s (no year-ago TTM)" % e["ttm_period_end"]
+        if e["fy"] is not None:
+            return e["fy"], None, "fiscal year to %s" % e["fy_period_end"]
+        return None, None, None
+    def level(key):
+        e = m[key]
+        if e["ttm"] is not None:
+            return e["ttm"], "TTM to %s" % e["ttm_period_end"]
+        if e["fy"] is not None:
+            return e["fy"], "fiscal year to %s" % e["fy_period_end"]
+        return None, None
+    _, rev_p, rev_basis = trailing("revenue")
+    rev_now = trailing("revenue")[0]
+    rev, rev_level_basis = level("revenue")
+    ni, ni_basis = level("net_income")
+    ni_p = trailing("net_income")[1]
+    fcf, fcf_basis = level("fcf")
+    fcf_p = trailing("fcf")[1]
+    debt = m["debt"]["latest"]
+    debt_ago = m["debt"]["year_ago"]
+    cash = m["cash"]["latest"]
+    flags, missing = [], []
+
+    def flag(k, cond):
+        (missing if cond is None else (flags if cond else [])).append(k)
+    flag("revenue_down", None if rev_now is None or rev_p is None else rev_now < rev_p)
+    flag("net_loss", None if ni is None else ni < 0)
+    flag("fcf_negative", None if fcf is None else fcf < 0)
+    flag("debt_up", None if debt is None or debt_ago is None else debt[1] > debt_ago[1])
+    # improving: the latest quarter against the same quarter a year earlier (revenue, net income, FCF)
+    improving = {}
+    for k in ("revenue", "net_income", "fcf"):
+        e = m[k]
+        if e["latest_q"] and e["year_ago_q"]:
+            improving[k] = e["latest_q"][1] > e["year_ago_q"][1]
+        else:
+            improving[k] = None
+    return {"status": "ok", "source": SOURCE_YAHOO_FUND,
+            "revenue_ttm": rev, "revenue_basis": rev_level_basis, "revenue_ttm_prior": rev_p,
+            "revenue_growth_basis": rev_basis if rev_p is not None else None,
+            "revenue_growth_pct": None if rev_now is None or not rev_p else round((rev_now / rev_p - 1) * 100, 1),
+            "net_income_ttm": ni, "net_income_prior": ni_p, "net_income_basis": ni_basis,
+            "fcf_ttm": fcf, "fcf_prior": fcf_p, "fcf_basis": fcf_basis,
+            "debt": debt[1] if debt else None, "debt_date": debt[0] if debt else None,
+            "debt_year_ago": debt_ago[1] if debt_ago else None, "debt_year_ago_date": debt_ago[0] if debt_ago else None,
+            "cash": cash[1] if cash else None, "cash_date": cash[0] if cash else None,
+            "net_cash": (cash[1] - debt[1]) if cash and debt and cash[0] == debt[0] else None,
+            "period_end": max([x for x in (m["revenue"].get("ttm_period_end"), m["net_income"].get("ttm_period_end"),
+                                           m["revenue"].get("fy_period_end")) if x], default=None),
+            "latest_vs_year_ago_q": improving, "flags": flags, "missing": missing, "series": m}
+
+
+def fetch_yahoo_fundamentals(symbols, as_of, cache, pause=0.3, a=None):
+    out = {}
+    for k, sym in enumerate(symbols):
+        raw = cache.get("yfund", sym) if cache else None
+        if raw is None:
+            try:
+                txt = scan.yahoo_get(yf_path(sym))
+                raw = {"%s|%s" % key: v for key, v in parse_yf(txt).items()}
+                if cache:
+                    cache.put("yfund", sym, raw)
+            except (scan.ScanError, ValueError, KeyError) as e:
+                out[sym] = {"status": "error", "source": SOURCE_YAHOO_FUND, "error": str(e)}
+                continue
+            time.sleep(pause)
+        parsed = {tuple(key.split("|")): [tuple(p) for p in v] for key, v in raw.items()}
+        out[sym] = yahoo_fundamentals(parsed, as_of) if parsed else {
+            "status": "no_data", "source": SOURCE_YAHOO_FUND}
+        if a is not None and (k + 1) % 50 == 0:
+            scan.progress(a, "  Yahoo fundamentals: %d of %d" % (k + 1, len(symbols)))
+    return out

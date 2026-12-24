@@ -1,0 +1,322 @@
+"""BOTTOM_REVERSAL research: candidate refinements and a trade-level walk-forward test. Standard library only.
+
+Nothing here changes the live rule. Every refinement below is computed on bars up to the signal day and
+tested over a grid of values; the live profile only takes a value after the user approves it.
+
+Refinements (names as in the output):
+  monthly_no_new_low_M  no new monthly low (lowest monthly low of the last 36 months) in the last M months
+  monthly_macd_up       monthly MACD(12,26,9) histogram below zero and higher than the month before (to date)
+  weekly_higher_low     the live rule's sign (latest confirmed weekly pivot low above the previous one)
+  base_break_N_W        this week's close above the high of the previous N weeks, whose high-low range is at
+                        most W % of its low (the end of a long consolidation)
+  res_break_vol_K       today's close above a resistance level (R5) that was above yesterday's close, with the
+                        day's volume at least K x the 50-session average
+  rs_spy_D              the stock / S&P 500 (SPY) ratio above its D-session average
+  fundamentals          not testable here: Yahoo gives about 5 quarters, SEC point-in-time history needs a
+                        User-Agent. The live scan shows "latest quarter vs a year earlier" instead.
+
+The test (cmd_research):
+  signal at session i's close -> entry at session i+1's OPEN (no look-ahead) -> exit at session i+H's close.
+  One trade at a time per chart, rule and horizon (no overlapping trades). Per trade: return, worst low
+  (MAE) and best high (MFE) between entry and exit. Costs: a round trip in % taken off every trade.
+  Split: train (signals before --split) / test (after). Market: SPY above / below its 200-session average on
+  the signal day. Survivorship: today's listed stocks only (delisted ones are missing).
+"""
+
+import datetime as _dt
+import json
+import math
+import statistics as st
+import time
+
+import scan  # noqa: E402
+import bottom  # noqa: E402
+
+GRID = {"monthly_no_new_low": [2, 3, 6], "base_break": [(13, 25), (13, 35), (26, 35), (26, 50)],
+        "res_break_vol": [1.0, 1.5, 2.0], "rs_spy": [50, 130]}
+HORIZONS = (5, 20, 60, 105)
+COSTS = (0.0, 0.2, 0.5)
+
+
+def _ema(xs, n):
+    k, out, e = 2.0 / (n + 1), [], None
+    for x in xs:
+        e = x if e is None else x * k + e * (1 - k)
+        out.append(e)
+    return out
+
+
+class Extra(object):
+    """The refinements' per-session values of one chart (bars up to i only)."""
+
+    def __init__(self, ch, spy_close):
+        self.ch = ch
+        b = ch.bars
+        self.n = len(b)
+        self.vpre = [0.0]
+        for x in b:
+            self.vpre.append(self.vpre[-1] + (x["v"] or 0))
+        self.spy = [spy_close.get(x["date"]) for x in b]
+        ratio = [(x["c"] / s) if s else None for x, s in zip(b, self.spy)]
+        self.ratio = ratio
+        self.rpre, self.rcnt = [0.0], [0]
+        for r in ratio:
+            self.rpre.append(self.rpre[-1] + (r or 0))
+            self.rcnt.append(self.rcnt[-1] + (1 if r else 0))
+        mc = [m["c"] for m in ch.months]
+        self.mlow = []
+        for m in ch.months:
+            self.mlow.append(min(x["l"] for x in b[m["first"]:m["last"] + 1]))
+        # monthly MACD on complete months; the current month is replaced by the close to date at query time
+        self.mc = mc
+        # weekly highs/lows for consolidations
+        self.wh = [w["h"] for w in ch.weeks]
+        self.wl = [w["l"] for w in ch.weeks]
+
+    def vol_avg(self, i, n=50):
+        if i < n:
+            return None
+        return (self.vpre[i] - self.vpre[i - n]) / n          # the 50 sessions BEFORE i
+
+    def rs_above(self, i, d):
+        if i + 1 < d or self.ratio[i] is None:
+            return None
+        cnt = self.rcnt[i + 1] - self.rcnt[i + 1 - d]
+        if cnt < d * 0.9:
+            return None
+        avg = (self.rpre[i + 1] - self.rpre[i + 1 - d]) / cnt
+        return self.ratio[i] > avg
+
+    def monthly_no_new_low(self, i, months):
+        m = self.ch.month_of[i]
+        if m < 36:
+            return None
+        lows = self.mlow[m - 35:m] + [min(x["l"] for x in self.ch.bars[self.ch.months[m]["first"]:i + 1])]
+        lo = min(lows)
+        last_lo_idx = max(k for k, v in enumerate(lows) if v == lo)
+        return last_lo_idx <= len(lows) - 1 - months
+
+    def monthly_macd_up(self, i):
+        m = self.ch.month_of[i]
+        if m < 36:
+            return None
+        closes = self.mc[:m] + [self.ch.bars[i]["c"]]
+        macd = [a - b for a, b in zip(_ema(closes, 12), _ema(closes, 26))]
+        sig = _ema(macd, 9)
+        h = [a - b for a, b in zip(macd, sig)]
+        return h[-1] < 0 and h[-1] > h[-2]
+
+    def base_break(self, i, nweeks, width):
+        k = self.ch.week_of[i]
+        if k < nweeks:
+            return None
+        hi, lo = max(self.wh[k - nweeks:k]), min(self.wl[k - nweeks:k])
+        return (hi - lo) / lo * 100 <= width and self.ch.bars[i]["c"] > hi
+
+    def res_break_vol(self, i, k):
+        if i < 51:
+            return None
+        prev = self.ch.bars[i - 1]["c"]
+        c = self.ch.bars[i]["c"]
+        lv = [x["level"] for x in self.ch.levels_at(i) if prev < x["level"] <= c]
+        avg = self.vol_avg(i)
+        if not avg:
+            return None
+        return bool(lv) and (self.ch.bars[i]["v"] or 0) >= k * avg
+
+
+def rules_for(prof):
+    """{name: fn(f, x, i) -> bool} - the base rules and every refinement added to the live rule."""
+    base = lambda f: f is not None and f["drawdown_pct"] is not None
+    live = lambda f: bottom.matches(f, prof)
+    dd = float(prof["drawdown"]["min_pct"])
+    stab = float(prof["stabilization"]["weeks"])
+    r1r2 = lambda f: base(f) and f["drawdown_pct"] >= dd and f["sessions_since_low"] >= 5 * stab
+    out = {"all_liquid_days": lambda f, x, i: True,
+           "drawdown_only": lambda f, x, i: base(f) and f["drawdown_pct"] >= dd,
+           "r1_r2": lambda f, x, i: r1r2(f),
+           "live_rule": lambda f, x, i: live(f)}
+    for m in GRID["monthly_no_new_low"]:
+        out["live+monthly_no_new_low_%d" % m] = (lambda m: lambda f, x, i: live(f) and x.monthly_no_new_low(i, m))(m)
+    out["live+monthly_macd_up"] = lambda f, x, i: live(f) and bool(x.monthly_macd_up(i))
+    out["r1_r2+weekly_higher_low"] = lambda f, x, i: r1r2(f) and bool(f["signal_state"].get("weekly_higher_low"))
+    for nw, w in GRID["base_break"]:
+        out["r1_r2+base_break_%d_%d" % (nw, w)] = (lambda nw, w: lambda f, x, i: r1r2(f) and bool(
+            x.base_break(i, nw, w)))(nw, w)
+    for k in GRID["res_break_vol"]:
+        out["live+res_break_vol_%s" % k] = (lambda k: lambda f, x, i: live(f) and bool(x.res_break_vol(i, k)))(k)
+    for d in GRID["rs_spy"]:
+        out["live+rs_spy_%d" % d] = (lambda d: lambda f, x, i: live(f) and bool(x.rs_above(i, d)))(d)
+    return out
+
+
+def _range_max(ch, a, b):
+    if not hasattr(ch, "spmax"):
+        highs = [x["h"] for x in ch.bars]
+        ch.spmax = [highs]
+        j = 1
+        while (1 << j) <= ch.n:
+            prev, half = ch.spmax[-1], 1 << (j - 1)
+            ch.spmax.append([max(prev[t], prev[t + half]) for t in range(ch.n - (1 << j) + 1)])
+            j += 1
+    k = (b - a + 1).bit_length() - 1
+    return max(ch.spmax[k][a], ch.spmax[k][b - (1 << k) + 1])
+
+
+def research(charts, spy_bars, prof, horizons=HORIZONS, split=None, min_price=5.0, min_volume=1000000):
+    """Pure. -> {rule: {period: {regime: {H: [trade dicts]}}}} reduced to stats by summarize()."""
+    spy_close = {b["date"]: b["c"] for b in spy_bars}
+    spy_list = [b["c"] for b in spy_bars]
+    spy_ma200 = {}
+    s = 0.0
+    for k, b in enumerate(spy_bars):
+        s += b["c"]
+        if k >= 200:
+            s -= spy_bars[k - 200]["c"]
+        if k >= 199:
+            spy_ma200[b["date"]] = s / 200
+    del spy_list
+    rules = rules_for(prof)
+    hmax = max(horizons)
+    trades = {r: [] for r in rules}
+    for sym in sorted(charts):
+        bars = charts[sym]
+        if len(bars) <= hmax + 2:
+            continue
+        ch = bottom.Chart(bars, prof)
+        x = Extra(ch, spy_close)
+        busy = {(r, h): -1 for r in rules for h in horizons}
+        for i in range(len(bars) - hmax - 1):
+            b = bars[i]
+            if b["c"] < min_price or (b["v"] or 0) < min_volume:
+                continue
+            f = ch.features(i)
+            if f is None:
+                continue
+            ma = spy_ma200.get(b["date"])
+            regime = None if ma is None or spy_close.get(b["date"]) is None else (
+                "bull" if spy_close[b["date"]] > ma else "bear")
+            period = "train" if split and b["date"] < split else "test"
+            for r, fn in rules.items():
+                if not fn(f, x, i):
+                    continue
+                for h in horizons:
+                    if busy[(r, h)] >= i:
+                        continue
+                    entry = bars[i + 1]["o"]
+                    if not entry:
+                        continue
+                    exit_ = bars[i + h]["c"]
+                    lo = ch.range_min(i + 1, i + h)
+                    hi = _range_max(ch, i + 1, i + h)
+                    trades[r].append((period, regime, h, b["date"].year, exit_ / entry - 1, lo / entry - 1,
+                                      hi / entry - 1))
+                    busy[(r, h)] = i + h
+    return trades
+
+
+def stats(rets, maes, mfes, cost):
+    if not rets:
+        return None
+    net = [r - cost / 100.0 for r in rets]
+    gains = sum(r for r in net if r > 0)
+    losses = -sum(r for r in net if r < 0)
+    return {"n": len(rets), "win_pct": round(100.0 * sum(1 for r in net if r > 0) / len(net), 1),
+            "mean_pct": round(100 * st.mean(net), 2), "median_pct": round(100 * st.median(net), 2),
+            "mae_mean_pct": round(100 * st.mean(maes), 2), "mae_median_pct": round(100 * st.median(maes), 2),
+            "mfe_mean_pct": round(100 * st.mean(mfes), 2), "mfe_median_pct": round(100 * st.median(mfes), 2),
+            "mfe_mae_ratio": round(st.mean(mfes) / -st.mean(maes), 2) if st.mean(maes) < 0 else None,
+            "profit_factor": round(gains / losses, 2) if losses else None}
+
+
+def summarize(trades, horizons=HORIZONS, costs=COSTS):
+    out = {}
+    for r, tl in trades.items():
+        out[r] = {}
+        for period in ("train", "test", "all"):
+            for regime in ("all", "bull", "bear"):
+                for h in horizons:
+                    sel = [t for t in tl if t[2] == h and (period == "all" or t[0] == period)
+                           and (regime == "all" or t[1] == regime)]
+                    if not sel:
+                        continue
+                    rets, maes, mfes = [t[4] for t in sel], [t[5] for t in sel], [t[6] for t in sel]
+                    out[r]["%s|%s|%d" % (period, regime, h)] = {"cost_%s" % c: stats(rets, maes, mfes, c)
+                                                                 for c in costs}
+        years = sorted({t[3] for t in tl})
+        out[r]["by_year_105"] = {y: stats([t[4] for t in tl if t[3] == y and t[2] == max(horizons)],
+                                          [t[5] for t in tl if t[3] == y and t[2] == max(horizons)],
+                                          [t[6] for t in tl if t[3] == y and t[2] == max(horizons)], 0.2)
+                                 for y in years}
+    return out
+
+
+def print_summary(summ, horizons=(20, 60, 105), cost=0.2):
+    for period in ("train", "test"):
+        for regime in ("all", "bull", "bear"):
+            print("\n%s, market %s, after a %.1f %% round trip. n = trades (one at a time per chart); win / mean / "
+                  "median = net return; MAE / MFE = mean worst low / best high from the entry; PF = profit factor."
+                  % (period.upper(), regime, cost))
+            print("%-34s" % "rule" + "".join("| %4dd %6s %6s %7s %7s %7s %7s %5s " % (
+                h, "n", "win", "mean", "median", "MAE", "MFE", "PF") for h in horizons))
+            for r, d in summ.items():
+                cells = []
+                for h in horizons:
+                    s = (d.get("%s|%s|%d" % (period, regime, h)) or {}).get("cost_%s" % cost)
+                    if not s:
+                        cells.append("| %4dd %6s %6s %7s %7s %7s %7s %5s " % (h, "-", "", "", "", "", "", ""))
+                        continue
+                    cells.append("| %4dd %6s %5.1f%% %6.2f%% %6.2f%% %6.1f%% %6.1f%% %5s " % (
+                        h, "{:,}".format(s["n"]), s["win_pct"], s["mean_pct"], s["median_pct"], s["mae_mean_pct"],
+                        s["mfe_mean_pct"], "n/a" if s["profit_factor"] is None else "%.2f" % s["profit_factor"]))
+                print("%-34s" % r[:34] + "".join(cells))
+
+
+def cmd_research(a):
+    t0 = time.time()
+    now = scan.parse_now(a.now)
+    prof = bottom.load_profile(a.profile)
+    last = scan.last_complete_session(now)
+    cache = None if a.no_cache else scan.Cache(a.cache_dir, last.isoformat())
+    if a.daily_offline:
+        data, _ = scan.load_offline(a.daily_offline)
+        symbols = [s for s in sorted(data) if s != "SPY"]
+    else:
+        symbols = scan.read_symbols(a)
+        data, _, _ = scan.fetch_daily_charts(sorted(set(symbols) | {"SPY"}), a.range, a.pause, cache, a,
+                                             label="v8 " + a.range)
+    if "SPY" not in data:
+        raise scan.ScanError("no SPY chart: the relative-strength test needs it")
+    spy = scan.daily_bars(data["SPY"], now)
+    charts = {}
+    for s in symbols:
+        if s in data and s != "SPY":
+            try:
+                charts[s] = scan.daily_bars(data[s], now)
+            except scan.ScanError:
+                pass
+    split = _dt.date.fromisoformat(a.split)
+    hs = tuple(int(x) for x in a.horizons.split(","))
+    trades = research(charts, spy, prof, hs, split, a.min_price, a.min_volume)
+    summ = summarize(trades, hs)
+    doc = {"created_by": "trader-scanner", "mode": "bottom-research", "category": "BOTTOM_REVERSAL",
+           "last_session": last.isoformat(), "charts": len(charts), "split": a.split, "horizons": list(hs),
+           "costs_round_trip_pct": list(COSTS), "grid": GRID, "profile": prof,
+           "entry": "the open of the session after the signal; exit at the close H sessions later",
+           "survivorship": "today's listed stocks only: companies delisted since (bankrupt, bought) are missing, "
+                           "which flatters any rule that buys fallen stocks",
+           "summary": summ}
+    if not a.no_write:
+        scan.write_json(a.out, json.loads(json.dumps(doc, default=str)))
+    if a.json:
+        print(json.dumps(doc, indent=2, default=str))
+        return 0
+    print("BOTTOM_REVERSAL research: %d charts, daily bars through %s, train before %s, test from %s. Entry at the "
+          "next open, exit at the close H sessions later, one trade at a time per chart and rule."
+          % (len(charts), last, a.split, a.split))
+    print_summary(summ, tuple(h for h in (20, 60, 105) if h in hs) or hs)
+    print("\nSurvivorship: today's listed stocks only (delisted ones are missing) - every number here is flattered "
+          "for a rule that buys fallen stocks. Not a forecast. (%.0f s)" % (time.time() - t0))
+    if not a.no_write:
+        print("Wrote %s (every horizon, cost and year)." % a.out)
+    return 0
