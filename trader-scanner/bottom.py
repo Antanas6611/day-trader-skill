@@ -1,0 +1,987 @@
+#!/usr/bin/env python3
+"""BOTTOM_REVERSAL for trader-scanner: deeply fallen stocks that show signs of turning up, for holds of
+days up to about five months (105 sessions). Long only. Standard library only.
+
+    python3 scan.py bottom                      # the scan: universe -> liquid -> rule -> levels, fundamentals, PM
+    python3 scan.py bottom-history              # walk-forward check of every grid variant, train vs test
+    python3 scan.py report                      # the daily Markdown report: swing top 10 + bottom top 10
+
+The swing mode is not touched: this file only reads scan.py's helpers.
+
+The rule (profile "trial"; every number is a key of BOTTOM_PROFILE, overridable with --profile FILE):
+  R1 drawdown      the last close is at least drawdown.min_pct below the highest high of the last
+                   drawdown.lookback_sessions (756, about 3 years; at least min_history_sessions of history)
+  R2 stabilization the lowest low of the last 252 sessions (the base low) was set at least
+                   stabilization.weeks weeks (5 sessions each) before the last session
+  R3 reversal      at least signals.min_count of:
+                   a) weekly_ma10      this week's close (the last close) above the 10-week average of weekly closes
+                   b) weekly_higher_low the latest confirmed weekly pivot low is above the one before it, and no
+                                       low since has gone under it
+                   c) monthly_rsi      last complete month's RSI 14 (monthly closes) under 30, and this month's
+                                       (month to date, last close) above it
+                   d) daily_ma20_ma50  daily MA20 above MA50
+  R4 liquidity     the scan's floors: $5 and 1,000,000 shares (the last session)
+  R5 levels        weekly pivots (pivot_weeks on each side, only once confirmed), pivot highs and lows within
+                   cluster_pct of each other merged into one level. Targets: the levels above the close, nearest
+                   first. Thesis invalidation: the base low (a close under it ends the idea).
+  Fundamentals     SEC XBRL, shown and flagged, never a filter: revenue TTM vs a year earlier, net income TTM,
+                   free cash flow TTM (operating cash flow minus capex), debt vs a year earlier, cash.
+  Order (R6)       no weighted score: reversal signs (most first), then fundamental red flags (fewest known first,
+                   then fewest missing), then reward:risk to the first target (largest first), then dollars
+                   traded, then the ticker. A bigger drawdown alone never ranks a chart higher.
+
+Weekly and monthly bars are built from the daily bars (Monday-Friday weeks, calendar months); the current
+week and month are "to date" and end at the last complete session. Nothing after the last complete session
+is used, and nothing missing is made up.
+"""
+
+import datetime as _dt
+import json
+import math
+import os
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import scan  # noqa: E402
+
+BOTTOM_PROFILE = {
+    "name": "trial",
+    "drawdown": {"min_pct": 30.0, "lookback_sessions": 756, "min_history_sessions": 252},   # R1
+    "stabilization": {"weeks": 4, "low_lookback_sessions": 252},                              # R2
+    "signals": {"min_count": 1,                                                               # R3
+                "weekly_ma10": {"enabled": True, "weeks": 10},
+                "weekly_higher_low": {"enabled": True},
+                "monthly_rsi": {"enabled": True, "below": 30.0, "period": 14},
+                "daily_ma20_ma50": {"enabled": True}},
+    "levels": {"pivot_weeks": 3, "cluster_pct": 3.0, "lookback_weeks": 260, "targets": 3},    # R5
+    "premarket": {"extended_pct": 5.0, "weak_pct": 2.0},     # the swing trial values, for the state names only
+    "grid": {"drawdown_pct": [15, 20, 30, 40, 50], "stabilization_weeks": [1, 2, 4, 8]},
+    "hold_sessions": 105,
+}
+SIGNALS = [("weekly_ma10", "weekly close above 10-week MA"),
+           ("weekly_higher_low", "weekly higher low"),
+           ("monthly_rsi", "monthly RSI turning up from under 30"),
+           ("daily_ma20_ma50", "daily MA20 above MA50")]
+SIGNAL_LABEL = dict(SIGNALS)
+FLAGS = [("revenue_down", "revenue TTM down"), ("net_loss", "net loss TTM"),
+         ("fcf_negative", "free cash flow TTM negative"), ("debt_up", "debt up from a year earlier")]
+RANK_RULE = ("most reversal signs first, then the fewest known fundamental red flags (then the fewest missing), "
+             "then the largest reward:risk to the first target, then the most dollars traded, then the ticker")
+HORIZONS = (2, 3, 5, 20, 40, 60, 105)
+DEFAULT_SPLIT = "2023-01-01"
+NOTE = ("A scan is a list of charts that match a rule, not a list of stocks to buy. Levels are rules, "
+        "not forecasts.")
+
+
+def load_profile(path=None):
+    prof = json.loads(json.dumps(BOTTOM_PROFILE))
+    if path:
+        with open(path, encoding="utf-8") as fh:
+            over = json.load(fh)
+        unknown = set(over.get("signals", {})) - set(prof["signals"])
+        if unknown:
+            raise scan.ScanError("unknown signals in the profile: %s" % ", ".join(sorted(unknown)))
+        prof = scan._merge(prof, over)
+    return prof
+
+
+# ---------------------------------------------------------------- bars
+
+def weekly(bars):
+    """Daily bars -> weekly bars (Monday-Friday), the last one to date. Each has 'last' = the index of
+    its last daily bar."""
+    out = []
+    for i, b in enumerate(bars):
+        y, w, _ = b["date"].isocalendar()
+        if out and out[-1]["key"] == (y, w):
+            x = out[-1]
+            x["h"], x["l"], x["c"], x["last"] = max(x["h"], b["h"]), min(x["l"], b["l"]), b["c"], i
+        else:
+            out.append({"key": (y, w), "date": b["date"], "o": b["o"], "h": b["h"], "l": b["l"], "c": b["c"],
+                        "first": i, "last": i})
+    return out
+
+
+def monthly(bars):
+    out = []
+    for i, b in enumerate(bars):
+        k = (b["date"].year, b["date"].month)
+        if out and out[-1]["key"] == k:
+            out[-1]["c"], out[-1]["last"] = b["c"], i
+        else:
+            out.append({"key": k, "c": b["c"], "first": i, "last": i})
+    return out
+
+
+def pivots(weeks, n):
+    """[(week index, 'H'|'L', price)] with n weeks on each side strictly lower highs / higher lows
+    (ties on the right side allowed). A pivot at week w needs weeks w+1..w+n, so it is only known
+    once week w+n is complete."""
+    out = []
+    for w in range(n, len(weeks) - n):
+        h, l = weeks[w]["h"], weeks[w]["l"]
+        left, right = weeks[w - n:w], weeks[w + 1:w + n + 1]
+        if all(x["h"] < h for x in left) and all(x["h"] <= h for x in right):
+            out.append((w, "H", h))
+        if all(x["l"] > l for x in left) and all(x["l"] >= l for x in right):
+            out.append((w, "L", l))
+    return out
+
+
+def cluster(prices, pct):
+    """Sorted prices -> [{level, touches, low, high}]: a price within pct % of the cluster's lowest
+    price joins it; the level is the cluster's mean."""
+    out = []
+    for p in sorted(prices):
+        if out and p <= out[-1]["low"] * (1 + pct / 100.0):
+            c = out[-1]
+            c["sum"] += p
+            c["touches"] += 1
+            c["high"] = p
+        else:
+            out.append({"low": p, "high": p, "sum": p, "touches": 1})
+    return [{"level": round(c["sum"] / c["touches"], 4), "touches": c["touches"], "low": c["low"],
+             "high": c["high"]} for c in out]
+
+
+def _rsi_state(closes, n):
+    """Wilder RSI after each close (None before n+1 closes), plus the (avg gain, avg loss) state,
+    the same math as scan.rsi."""
+    vals, state = [None] * len(closes), [None] * len(closes)
+    if len(closes) < n + 1:
+        return vals, state
+    g = [max(0.0, closes[i] - closes[i - 1]) for i in range(1, len(closes))]
+    lo = [max(0.0, closes[i - 1] - closes[i]) for i in range(1, len(closes))]
+    ag, al = sum(g[:n]) / n, sum(lo[:n]) / n
+    for i in range(n, len(closes)):
+        if i > n:
+            ag = (ag * (n - 1) + g[i - 1]) / n
+            al = (al * (n - 1) + lo[i - 1]) / n
+        vals[i] = 100 - 100 / (1 + ag / al) if al else 100.0
+        state[i] = (ag, al)
+    return vals, state
+
+
+def _rsi_step(state, prev_close, close, n):
+    ag, al = state
+    ag = (ag * (n - 1) + max(0.0, close - prev_close)) / n
+    al = (al * (n - 1) + max(0.0, prev_close - close)) / n
+    return 100 - 100 / (1 + ag / al) if al else 100.0
+
+
+class Chart(object):
+    """Every per-session feature of one chart, computed once, using for session i only bars 0..i."""
+
+    def __init__(self, bars, prof):
+        self.bars, self.prof = bars, prof
+        self.n = len(bars)
+        self.weeks = weekly(bars)
+        self.week_of = [0] * self.n
+        for k, w in enumerate(self.weeks):
+            for i in range(w["first"], w["last"] + 1):
+                self.week_of[i] = k
+        self.months = monthly(bars)
+        self.month_of = [0] * self.n
+        for k, m in enumerate(self.months):
+            for i in range(m["first"], m["last"] + 1):
+                self.month_of[i] = k
+        c = [b["c"] for b in bars]
+        self.pre = [0.0]
+        for x in c:
+            self.pre.append(self.pre[-1] + x)
+        wc = [w["c"] for w in self.weeks]           # complete weeks' closes (the last one is to date)
+        self.wpre = [0.0]
+        for x in wc:
+            self.wpre.append(self.wpre[-1] + x)
+        rp = prof["signals"]["monthly_rsi"]["period"]
+        self.mrsi, self.mstate = _rsi_state([m["c"] for m in self.months], int(rp))
+        lv = prof["levels"]
+        self.piv = pivots(self.weeks, int(lv["pivot_weeks"]))
+        self._levels_cache, self._known_cache = {}, {}
+        # sliding max of highs / min of lows (index of the newest extreme)
+        self.max_high = self._sliding([b["h"] for b in bars], int(prof["drawdown"]["lookback_sessions"]), max)
+        self.min_low = self._sliding([b["l"] for b in bars], int(prof["stabilization"]["low_lookback_sessions"]),
+                                     min)
+        # sparse table for range minimum of lows
+        lows = [b["l"] for b in bars]
+        self.sp = [lows]
+        j = 1
+        while (1 << j) <= self.n:
+            prev = self.sp[-1]
+            half = 1 << (j - 1)
+            self.sp.append([min(prev[i], prev[i + half]) for i in range(self.n - (1 << j) + 1)])
+            j += 1
+
+    @staticmethod
+    def _sliding(xs, window, fn):
+        """[(value, index)] of the window ending at each i; ties keep the newest index."""
+        from collections import deque
+        dq, out = deque(), []
+        better = (lambda a, b: a >= b) if fn is max else (lambda a, b: a <= b)
+        for i, x in enumerate(xs):
+            while dq and better(x, xs[dq[-1]]):
+                dq.pop()
+            dq.append(i)
+            while dq[0] <= i - window:
+                dq.popleft()
+            out.append((xs[dq[0]], dq[0]))
+        return out
+
+    def range_min(self, a, b):
+        """Min low of bars a..b inclusive."""
+        if a > b:
+            return None
+        k = (b - a + 1).bit_length() - 1
+        return min(self.sp[k][a], self.sp[k][b - (1 << k) + 1])
+
+    def ma(self, i, n):
+        if i + 1 < n:
+            return None
+        return (self.pre[i + 1] - self.pre[i + 1 - n]) / n
+
+    def known_pivots(self, i):
+        """Pivots known at session i: pivot week + pivot_weeks must be a complete week before i's week."""
+        k = self.week_of[i]
+        if k not in self._known_cache:
+            n = int(self.prof["levels"]["pivot_weeks"])
+            lb = int(self.prof["levels"]["lookback_weeks"])
+            self._known_cache[k] = [p for p in self.piv if p[0] + n < k and p[0] >= k - lb]
+        return self._known_cache[k]
+
+    def _lows(self, i):
+        k = self.week_of[i]
+        key = ("L", k)
+        if key not in self._known_cache:
+            self._known_cache[key] = [p for p in self.known_pivots(i) if p[1] == "L"]
+        return self._known_cache[key]
+
+    def levels_at(self, i):
+        """Clusters known at session i (the same for every session of a week)."""
+        k = self.week_of[i]
+        if k not in self._levels_cache:
+            self._levels_cache[k] = cluster([p[2] for p in self.known_pivots(i)],
+                                            float(self.prof["levels"]["cluster_pct"]))
+        return self._levels_cache[k]
+
+    def features(self, i):
+        """The rule's numbers at session i, or None when the history is too short."""
+        prof = self.prof
+        dd = prof["drawdown"]
+        if i + 1 < int(dd["min_history_sessions"]):
+            return None
+        b = self.bars[i]
+        close = b["c"]
+        hi, hi_i = self.max_high[i]
+        lo, lo_i = self.min_low[i]
+        drawdown = (1 - close / hi) * 100 if hi else None
+        sessions_since_low = i - lo_i
+        sig = {}
+        s = prof["signals"]
+        k = self.week_of[i]
+        # a) this week's close (to date) above the 10-week average of weekly closes (this week's to date)
+        if s["weekly_ma10"]["enabled"]:
+            nw = int(s["weekly_ma10"]["weeks"])
+            if k + 1 >= nw:
+                avg = (self.wpre[k] - self.wpre[k + 1 - nw] + close) / nw
+                sig["weekly_ma10"] = close > avg
+            else:
+                sig["weekly_ma10"] = None
+        # b) weekly higher low
+        if s["weekly_higher_low"]["enabled"]:
+            lows = self._lows(i)
+            if len(lows) >= 2:
+                w_last, _, p_last = lows[-1]
+                since = self.range_min(self.weeks[w_last]["last"] + 1, i)
+                sig["weekly_higher_low"] = p_last > lows[-2][2] and (since is None or since >= p_last)
+            else:
+                sig["weekly_higher_low"] = None
+        # c) monthly RSI turning up from under 30
+        if s["monthly_rsi"]["enabled"]:
+            m = self.month_of[i]
+            n = int(s["monthly_rsi"]["period"])
+            prev = self.mrsi[m - 1] if m >= 1 else None
+            if prev is None or self.mstate[m - 1] is None:
+                sig["monthly_rsi"] = None
+            else:
+                now = _rsi_step(self.mstate[m - 1], self.months[m - 1]["c"], close, n)
+                sig["monthly_rsi"] = prev < float(s["monthly_rsi"]["below"]) and now > prev
+        # d) daily MA20 above MA50
+        if s["daily_ma20_ma50"]["enabled"]:
+            m20, m50 = self.ma(i, 20), self.ma(i, 50)
+            sig["daily_ma20_ma50"] = None if m50 is None else m20 > m50
+        on = [kk for kk, _ in SIGNALS if sig.get(kk)]
+        # levels
+        levels = self.levels_at(i)
+        above = [c for c in levels if c["level"] > close]
+        below = [c for c in levels if c["level"] < close]
+        nt = int(prof["levels"]["targets"])
+        targets = [scan._floor2(c["level"]) for c in above[:nt]]
+        inval = scan._floor2(lo)
+        rr = None
+        if targets and close > inval:
+            rr = (targets[0] - close) / (close - inval)
+        return {"i": i, "date": b["date"], "close": close, "high_lookback": hi, "high_date": self.bars[hi_i]["date"],
+                "drawdown_pct": drawdown, "base_low": lo, "base_low_date": self.bars[lo_i]["date"],
+                "sessions_since_low": sessions_since_low, "signals": on, "signal_state": sig,
+                "targets": targets, "target_touches": [c["touches"] for c in above[:nt]],
+                "support": scan._floor2(below[-1]["level"]) if below else None,
+                "invalidation": inval, "reward_risk": rr, "volume": b["v"]}
+
+
+def matches(f, prof, drawdown_pct=None, weeks=None):
+    """R1-R3 on a features dict."""
+    if f is None or f["drawdown_pct"] is None:
+        return False
+    x = prof["drawdown"]["min_pct"] if drawdown_pct is None else drawdown_pct
+    w = prof["stabilization"]["weeks"] if weeks is None else weeks
+    return (f["drawdown_pct"] >= x and f["sessions_since_low"] >= 5 * w
+            and len(f["signals"]) >= int(prof["signals"]["min_count"]))
+
+
+# ---------------------------------------------------------------- fundamentals (SEC XBRL, never a filter)
+
+FUND_CONCEPTS = {
+    "revenue": None,  # facts.CONCEPTS["revenue"]
+    "net_income": None,
+    "ocf": ["NetCashProvidedByUsedInOperatingActivities",
+            "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations"],
+    "capex": ["PaymentsToAcquirePropertyPlantAndEquipment", "PaymentsToAcquireProductiveAssets"],
+}
+DEBT_CONCEPTS = [["LongTermDebt"], ["LongTermDebtNoncurrent", "LongTermDebtCurrent"],
+                 ["LongTermDebtAndCapitalLeaseObligations"], ["DebtInstrumentCarryingAmount"]]
+SHORT_DEBT = ["ShortTermBorrowings", "CommercialPaper"]
+CASH = ["CashAndCashEquivalentsAtCarryingValue",
+        "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents"]
+
+
+def _facts():
+    sys.path.insert(0, os.path.join(os.path.dirname(HERE), "trader-analyst"))
+    import facts  # noqa: E402
+    return facts
+
+
+def _ttm(facts, cf, concepts, as_of):
+    """Trailing twelve months of a flow as of a date, from 10-Q/10-K periods filed by then:
+    a 12-month period, or the last fiscal year + this year-to-date - last year's same span.
+    -> (value, period end, prior-year TTM) or (None, None, None)."""
+    for concept in concepts:
+        per = facts.periods([f for f in facts.facts_for(cf, concept, "USD")
+                             if f.get("filed", "9999") <= as_of.isoformat()])
+        if not per:
+            continue
+        spans = {}
+        for (s, e), f in per.items():
+            spans[(s, e)] = (_dt.date.fromisoformat(s), _dt.date.fromisoformat(e), f["val"])
+
+        def at(end):
+            ends = [v for v in spans.values() if v[1] == end]
+            year = [v for v in ends if 350 <= (v[1] - v[0]).days <= 380]
+            if year:
+                return year[0][2]
+            for s, e, val in sorted(ends, key=lambda v: v[0]):      # a year-to-date span
+                days = (e - s).days
+                prior = [v for v in spans.values() if abs((v[1] - (e - _dt.timedelta(days=365))).days) <= 10
+                         and abs((v[1] - v[0]).days - days) <= 10]
+                fy = [v for v in spans.values() if 350 <= (v[1] - v[0]).days <= 380
+                      and abs((v[1] - (s - _dt.timedelta(days=1))).days) <= 10]
+                if prior and fy:
+                    return fy[0][2] + val - prior[0][2]
+            return None
+
+        ends = sorted({v[1] for v in spans.values()}, reverse=True)
+        for end in ends:
+            now = at(end)
+            if now is None:
+                continue
+            ago = [e for e in ends if abs((e - (end - _dt.timedelta(days=365))).days) <= 10]
+            prior = at(ago[0]) if ago else None
+            return now, end, prior
+    return None, None, None
+
+
+def _instant(facts, cf, concepts, as_of, back_days=0):
+    """The newest instant value (balance sheet) filed by as_of, summed over the concepts given;
+    back_days > 0 gives the one about that many days before the newest."""
+    vals = []
+    for concept in concepts:
+        pts = {}
+        for f in facts.facts_for(cf, concept, "USD"):
+            if "start" in f or f.get("filed", "9999") > as_of.isoformat():
+                continue
+            if f.get("form", "").split("/")[0] not in ("10-Q", "10-K", "20-F", "40-F"):
+                continue
+            pts[f["end"]] = f["val"]
+        if not pts:
+            return None, None
+        vals.append(pts)
+    ends = sorted(set.intersection(*[set(p) for p in vals]), reverse=True)
+    if not ends:
+        return None, None
+    end = ends[0]
+    if back_days:
+        target = _dt.date.fromisoformat(end) - _dt.timedelta(days=back_days)
+        near = [e for e in ends if abs((_dt.date.fromisoformat(e) - target).days) <= 15]
+        if not near:
+            return None, None
+        end = near[0]
+    return sum(p[end] for p in vals), end
+
+
+def fundamentals_from(cf, as_of):
+    """Pure: a companyfacts document -> the numbers and flags. Missing stays None."""
+    facts = _facts()
+    rev, rev_end, rev_prior = _ttm(facts, cf, facts.CONCEPTS["revenue"], as_of)
+    ni, ni_end, _ = _ttm(facts, cf, facts.CONCEPTS["net_income"], as_of)
+    ocf, ocf_end, _ = _ttm(facts, cf, FUND_CONCEPTS["ocf"], as_of)
+    capex, cap_end, _ = _ttm(facts, cf, FUND_CONCEPTS["capex"], as_of)
+    fcf = (ocf - capex) if ocf is not None and capex is not None and ocf_end == cap_end else None
+    debt = debt_end = debt_ago = None
+    for group in DEBT_CONCEPTS:
+        debt, debt_end = _instant(facts, cf, group, as_of)
+        if debt is not None:
+            debt_ago, _ = _instant(facts, cf, group, as_of, back_days=365)
+            break
+    short, _ = _instant(facts, cf, SHORT_DEBT[:1], as_of)
+    cash, cash_end = None, None
+    for c in CASH:
+        cash, cash_end = _instant(facts, cf, [c], as_of)
+        if cash is not None:
+            break
+    flags, missing = [], []
+
+    def flag(key, cond):
+        if cond is None:
+            missing.append(key)
+        elif cond:
+            flags.append(key)
+    flag("revenue_down", None if rev is None or rev_prior is None else rev < rev_prior)
+    flag("net_loss", None if ni is None else ni < 0)
+    flag("fcf_negative", None if fcf is None else fcf < 0)
+    flag("debt_up", None if debt is None or debt_ago is None else debt > debt_ago)
+    return {"revenue_ttm": rev, "revenue_ttm_prior": rev_prior,
+            "revenue_growth_pct": None if rev is None or not rev_prior else round((rev / rev_prior - 1) * 100, 1),
+            "net_income_ttm": ni, "ocf_ttm": ocf, "capex_ttm": capex, "fcf_ttm": fcf,
+            "debt": debt, "debt_year_ago": debt_ago, "short_term_borrowings": short, "cash": cash,
+            "period_end": max([e for e in (rev_end, ni_end, ocf_end) if e], default=None),
+            "debt_date": debt_end, "cash_date": cash_end,
+            "flags": flags, "missing": missing}
+
+
+def fetch_fundamentals(symbols, as_of, ua, cache_dir, a=None, offline=None):
+    """{SYM: fundamentals or {'status': ...}}. Never raises for one company; no UA -> every row says so."""
+    out = {}
+    if not ua and not offline:
+        return {s: {"status": "no_user_agent"} for s in symbols}
+    facts = _facts()
+    fetch = facts.Fetcher(ua=ua, offline=offline)
+    try:
+        ciks = facts.ticker_ciks(fetch)
+    except facts.FactsError as e:
+        return {s: {"status": "error", "error": str(e)} for s in symbols}
+    folder = os.path.join(cache_dir, "sec")
+    for k, sym in enumerate(symbols):
+        hit = ciks.get(sym.upper())
+        if not hit:
+            out[sym] = {"status": "no_cik"}
+            continue
+        cik = hit[0]
+        f = os.path.join(folder, "%s-%s.json" % (as_of.isoformat(), cik))
+        if not offline and os.path.exists(f):
+            with open(f, encoding="utf-8") as fh:
+                out[sym] = json.load(fh)
+            continue
+        try:
+            cf = fetch.json(facts.FACTS_URL % cik, "companyfacts-CIK%s.json" % cik)
+            row = dict(fundamentals_from(cf, as_of), status="ok", cik=cik, name=hit[1])
+        except facts.FactsError as e:
+            row = {"status": "error", "error": str(e), "cik": cik}
+        out[sym] = row
+        if not offline and row["status"] == "ok":
+            os.makedirs(folder, exist_ok=True)
+            with open(f + ".tmp", "w", encoding="utf-8") as fh:
+                json.dump(row, fh, default=str)
+            os.replace(f + ".tmp", f)
+        if a is not None and (k + 1) % 50 == 0:
+            scan.progress(a, "  SEC company facts: %d of %d" % (k + 1, len(symbols)))
+    return out
+
+
+# ---------------------------------------------------------------- scan
+
+def row_from(sym, f, bars, prof):
+    close = f["close"]
+    pct = lambda x: None if x is None else round((x / close - 1) * 100, 2)
+    return {"symbol": sym, "close": round(close, 4), "close_date": f["date"].isoformat(),
+            "drawdown_pct": round(f["drawdown_pct"], 2), "high_lookback": round(f["high_lookback"], 4),
+            "high_date": f["high_date"].isoformat(), "base_low": round(f["base_low"], 4),
+            "base_low_date": f["base_low_date"].isoformat(), "weeks_since_low": round(f["sessions_since_low"] / 5.0, 1),
+            "signals": f["signals"], "signal_state": f["signal_state"],
+            "targets": f["targets"], "target_pct": [pct(t) for t in f["targets"]],
+            "target_touches": f["target_touches"], "support": f["support"],
+            "invalidation_level": f["invalidation"], "to_invalidation_pct": pct(f["invalidation"]),
+            "reward_risk": None if f["reward_risk"] is None else round(f["reward_risk"], 2),
+            "volume": f["volume"], "dollar_volume": close * (f["volume"] or 0),
+            "hold_sessions_max": prof["hold_sessions"]}
+
+
+def rank(rows):
+    def key(r):
+        fu = r.get("fundamentals") or {}
+        ok = fu.get("status") == "ok"
+        flags = len(fu.get("flags", [])) if ok else len(FLAGS)
+        missing = len(fu.get("missing", [])) if ok else len(FLAGS)
+        rr = r["reward_risk"] if r["reward_risk"] is not None else -math.inf
+        return (-len(r["signals"]), flags if ok else 0, missing, -rr, -r["dollar_volume"], r["symbol"])
+    # with no fundamentals for anyone, the fundamentals keys are equal for all and drop out
+    rows.sort(key=key)
+    keep = [r for r in rows if r.get("pm_status") != "invalidated"]
+    out = [r for r in rows if r.get("pm_status") == "invalidated"]
+    for k, r in enumerate(keep, 1):
+        r["rank"] = k
+    return keep, out
+
+
+def _pm(rows, data, day, cutoff, prof):
+    for r in rows:
+        r.update({"pm_status": "not_checked", "pm_price": None, "pm_time": None, "gap_pct": None})
+        if data is None:
+            continue
+        s = data.get(r["symbol"])
+        pts = scan.premarket_points(s, day, cutoff) if s else []
+        if not pts:
+            r["pm_status"] = "no_data"
+            continue
+        last_t, last = pts[-1][0], pts[-1][1]
+        state, gap = scan.swing_pm_state(last, r["close"], r["invalidation_level"], prof)
+        r.update({"pm_status": state, "pm_price": round(last, 4), "pm_time": last_t.strftime("%H:%M"),
+                  "gap_pct": round(gap, 2)})
+
+
+def _m(x):
+    if x is None:
+        return "n/a"
+    s = "-" if x < 0 else ""
+    x = abs(x)
+    for d, u in ((1e9, "B"), (1e6, "M"), (1e3, "K")):
+        if x >= d:
+            return "%s$%.1f%s" % (s, x / d, u)
+    return "%s$%.0f" % (s, x)
+
+
+def fund_cell(fu):
+    if not fu:
+        return "n/a"
+    st = fu.get("status")
+    if st != "ok":
+        return {"no_user_agent": "n/a (no SEC User-Agent)", "no_cik": "n/a (no SEC CIK)"}.get(
+            st, "n/a (%s)" % (fu.get("error") or st)[:60])
+    g = fu["revenue_growth_pct"]
+    parts = ["rev %s%s" % (_m(fu["revenue_ttm"]), "" if g is None else " (%+.1f%%)" % g),
+             "NI %s" % _m(fu["net_income_ttm"]), "FCF %s" % _m(fu["fcf_ttm"]),
+             "debt %s" % _m(fu["debt"]), "cash %s" % _m(fu["cash"])]
+    fl = ", ".join(dict(FLAGS)[f] for f in fu["flags"]) or "no red flag"
+    if fu["missing"]:
+        fl += "; missing: " + ", ".join(fu["missing"])
+    return "; ".join(parts) + " [" + fl + "]"
+
+
+def table(rows, plain=False):
+    hdr = ["#", "Ticker", "Close", "Drawdown", "Base low (weeks ago)", "Signs", "Targets", "Invalidation", "R:R",
+           "Pre-market", "Fundamentals"]
+    body = []
+    for r in rows:
+        tg = ", ".join("%s (%+.1f%%)" % (scan._p(t), p) for t, p in zip(r["targets"], r["target_pct"])) or "n/a"
+        pm = ("%s %+.2f%% %s" % (scan.money(r["pm_price"]), r["gap_pct"], r["pm_status"])
+              if r.get("pm_price") is not None else r.get("pm_status", "not_checked"))
+        body.append((r.get("rank") or "-", scan.ticker_link(r["symbol"]), scan.money(r["close"]),
+                     "-%.1f%%" % r["drawdown_pct"], "%s (%.1f)" % (scan._p(r["base_low"]), r["weeks_since_low"]),
+                     "%d: %s" % (len(r["signals"]), ", ".join(SIGNAL_LABEL[s] for s in r["signals"])), tg,
+                     "%s (%.1f%%)" % (scan._p(r["invalidation_level"]), r["to_invalidation_pct"]),
+                     "n/a" if r["reward_risk"] is None else "%.2f" % r["reward_risk"], pm,
+                     fund_cell(r.get("fundamentals"))))
+    if plain:
+        return ["  " + "  ".join(str(c) for c in b) for b in body]
+    return scan.md_table(hdr, body)
+
+
+def cmd_bottom(a):
+    t0 = time.time()
+    now = scan.parse_now(a.now)
+    prof = load_profile(a.profile)
+    if a.drawdown_pct is not None:
+        prof["drawdown"]["min_pct"] = a.drawdown_pct
+    if a.stabilization_weeks is not None:
+        prof["stabilization"]["weeks"] = a.stabilization_weeks
+    last = scan.last_complete_session(now)
+    cache = None if (a.no_cache or a.offline) else scan.Cache(a.cache_dir, last.isoformat())
+    symbols, data, failed = scan._swing_universe(a)
+    # stage 1: liquidity and a close from the last session (spark, the swing mode's cached request)
+    if data is None:
+        scan.progress(a, "Stage 1: daily closes for %s symbols (spark, cache %s)..."
+                      % ("{:,}".format(len(symbols)), "on" if cache else "off"))
+        data, failed = scan.fetch_spark(symbols, "1y", "1d", a.pause, a, cache=cache)
+    liquid, c1 = [], {"fetched": 0, "illiquid": 0, "old_close": 0}
+    for sym in symbols:
+        s = data.get(sym)
+        if not s:
+            continue
+        c1["fetched"] += 1
+        meta = s.get("meta") or {}
+        closes = scan.daily_closes(s, now)
+        price = meta.get("regularMarketPrice") or (closes[-1][1] if closes else None)
+        vol = meta.get("regularMarketVolume")
+        if price is None or price < a.min_price or (a.min_volume > 0 and (vol is None or vol < a.min_volume)):
+            c1["illiquid"] += 1
+            continue
+        if not closes or closes[-1][0] != last:
+            c1["old_close"] += 1
+            continue
+        liquid.append(sym)
+    # stage 2: the v8 daily chart (10 years) of every liquid chart
+    if a.daily_offline:
+        ddata, dfailed = scan.load_offline(a.daily_offline)
+        stopped = []
+    else:
+        scan.progress(a, "Stage 2: v8 daily charts (%s) for %s liquid charts (one request each, cache %s)..."
+                      % (a.range, "{:,}".format(len(liquid)), "on" if cache else "off"))
+        ddata, dfailed, stopped = scan.fetch_daily_charts(liquid, a.range, a.pause, cache, a, label="v8 " + a.range)
+    rows, reasons, nfail2 = [], {}, 0
+    for sym in liquid:
+        if sym not in ddata:
+            nfail2 += 1
+            continue
+        try:
+            bars = scan.daily_bars(ddata[sym], now)
+        except scan.ScanError:
+            nfail2 += 1
+            continue
+        if not bars or bars[-1]["date"] != last:
+            reasons["old_close"] = reasons.get("old_close", 0) + 1
+            continue
+        f = Chart(bars, prof).features(len(bars) - 1)
+        if f is None:
+            reasons["short_history"] = reasons.get("short_history", 0) + 1
+            continue
+        if not matches(f, prof):
+            continue
+        rows.append(row_from(sym, f, bars, prof))
+    # fundamentals for every match (shown, never a filter)
+    ua = _facts().user_agent(a.user_agent, a.config)   # the CLI, SEC_USER_AGENT or sec_user_agent; never made up
+    fund = fetch_fundamentals([r["symbol"] for r in rows], last, ua, a.cache_dir, a, offline=a.sec_offline) \
+        if rows else {}
+    for r in rows:
+        r["fundamentals"] = fund.get(r["symbol"])
+    # pre-market (stage 3), as in swing
+    day, cutoff, pm_note, pmdata = None, None, "", None
+    try:
+        if a.pm_offline and not a.now:
+            raise scan.ScanError("offline pre-market replay: give --now \"YYYY-MM-DD HH:MM\"")
+        day, cutoff = scan.premarket_window(now, scan.parse_hhmm(a.at) if a.at else None, None)
+    except scan.ScanError as e:
+        pm_note = str(e).split(" Run ")[0] + " Run bottom again from 4:05 to 9:30 AM ET for the pre-market states."
+    if day is not None and rows:
+        if a.pm_offline:
+            pmdata, _ = scan.load_offline(a.pm_offline)
+        elif a.offline:
+            pm_note = "offline run without --pm-offline: pre-market not checked"
+        elif scan.to_eastern(scan.parse_now(None)).date() != day:
+            pm_note = "Yahoo's live pre-market is today's only: replay with --pm-offline"
+        else:
+            pmdata, _ = scan.fetch_spark([r["symbol"] for r in rows], "1d", "%dm" % scan.BAR_MIN, a.pause, a,
+                                         prepost=True)
+        if pmdata is not None and scan.prev_trading_day(day) != last:
+            pm_note = "the daily bars end %s, not the session before %s: pre-market not compared" % (last, day)
+            pmdata = None
+    _pm(rows, pmdata, day, cutoff, prof)
+    hits, invalidated = rank(rows)
+    fund_ok = sum(1 for r in rows if (r.get("fundamentals") or {}).get("status") == "ok")
+    doc = {"created_by": "trader-scanner", "created_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "mode": "bottom",
+           "category": "BOTTOM_REVERSAL", "last_session": last.isoformat(),
+           "as_of": "daily bars through %s close%s" % (last, ("; pre-market %s %s ET" % (
+               day, cutoff.strftime("%H:%M"))) if pmdata is not None else ""),
+           "premarket_checked": pmdata is not None, "premarket_note": pm_note or None,
+           "universe": len(symbols), "liquid": len(liquid), "failed": len(symbols) - c1["fetched"] + nfail2,
+           "unchecked": len(stopped), "matched": len(rows), "fundamentals_ok": fund_ok,
+           "fundamentals_note": None if ua or a.sec_offline else
+           "no SEC User-Agent: set sec_user_agent in trader/config.json (your name and email) or SEC_USER_AGENT",
+           "source": "yahoo spark 1d 1y (stage 1), v8 chart 1d %s (stage 2), SEC XBRL company facts, "
+                     "spark 5m includePrePost (pre-market)" % a.range,
+           "profile": prof, "filters": {"min_price": a.min_price, "min_volume": a.min_volume},
+           "rank_rule": RANK_RULE, "note": NOTE + " Long only.", "hits": hits, "invalidated": invalidated}
+    if not a.no_write:
+        scan.write_json(a.out, doc)
+    if a.json:
+        print(json.dumps(dict(doc, counts=dict(c1, dropped=reasons), seconds=round(time.time() - t0, 1)),
+                         indent=2, default=str))
+        return 0 if hits or invalidated else 1
+    local = scan.to_eastern(now)
+    print("BOTTOM_REVERSAL scan (holds up to %d sessions, long only), %s ET, profile %s: drawdown >= %s%%, base low "
+          ">= %s weeks old, >= %d reversal sign(s). Daily bars through %s close."
+          % (prof["hold_sessions"], local.strftime("%a %Y-%m-%d %H:%M"), prof["name"],
+             scan._n(prof["drawdown"]["min_pct"]), scan._n(prof["stabilization"]["weeks"]),
+             int(prof["signals"]["min_count"]), last))
+    print("Stage 1: fetched %s of %s; %s liquid ($%s / %s shares)%s." % (
+        "{:,}".format(c1["fetched"]), "{:,}".format(len(symbols)), "{:,}".format(len(liquid)),
+        scan._n(a.min_price), "{:,}".format(a.min_volume),
+        (", %d with no close from %s" % (c1["old_close"], last)) if c1["old_close"] else ""))
+    print("Stage 2: %s charts checked%s%s; %d matched." % (
+        "{:,}".format(len(liquid) - len(stopped)), (" (%d failed)" % nfail2) if nfail2 else "",
+        (" (%s)" % ", ".join("%d %s" % (v, k.replace("_", " ")) for k, v in sorted(reasons.items()))) if reasons
+        else "", len(rows)))
+    if stopped:
+        print("PARTIAL: %d charts not checked (Yahoo kept answering 429)." % len(stopped))
+    print("Fundamentals: %s." % ("%d of %d from SEC XBRL (shown and flagged, never a filter)" % (fund_ok, len(rows))
+                                 if ua or a.sec_offline else doc["fundamentals_note"]))
+    print("Pre-market: %s." % ("at %s ET" % cutoff.strftime("%H:%M") if pmdata is not None else
+                               "not checked: " + (pm_note or "nothing to check")))
+    print("Order: %s." % RANK_RULE)
+    if hits:
+        print("%d chart%s matched BOTTOM_REVERSAL:" % (len(hits), "" if len(hits) == 1 else "s"))
+        print("\n".join(table(hits[:a.show], a.plain)))
+        if len(hits) > a.show:
+            print("  ... and %d more in %s (--show N for more)." % (len(hits) - a.show, a.out))
+    else:
+        print("No chart matched BOTTOM_REVERSAL.")
+    if invalidated:
+        print("INVALIDATED in the pre-market (under the base low), listed apart:")
+        print("\n".join(table(invalidated[:a.show], a.plain)))
+    if not a.no_write:
+        print("Wrote %s (mode bottom, %d hits, %d invalidated). trader/swing.json and trader/watchlist.json are "
+              "not touched." % (a.out, len(hits), len(invalidated)))
+    print(NOTE)
+    return 0 if hits or invalidated else 1
+
+
+# ---------------------------------------------------------------- history
+
+def _blank(horizons):
+    return {"n": 0, "episodes": 0, "no_target": 0, "target_pct_sum": 0.0, "inval_pct_sum": 0.0,
+            "h": {h: {"trigger": 0, "invalidation": 0, "ambiguous": 0, "neither": 0, "above_close": 0}
+                  for h in horizons}}
+
+
+def _add(acc, f, ev, day, future, horizons, first):
+    acc["n"] += 1
+    acc["episodes"] += 1 if first else 0
+    if not f["targets"]:
+        acc["no_target"] += 1
+    else:
+        acc["target_pct_sum"] += (f["targets"][0] / f["close"] - 1) * 100
+        acc["inval_pct_sum"] += (1 - f["invalidation"] / f["close"]) * 100
+    for h in horizons:
+        x = acc["h"][h]
+        if not f["targets"]:
+            pass
+        elif ev is not None and day <= h:
+            x[ev] += 1
+        else:
+            x["neither"] += 1
+        if future[h - 1]["c"] > f["close"]:
+            x["above_close"] += 1
+
+
+def history(charts, prof, horizons=HORIZONS, split=None, min_price=5.0, min_volume=1000000, end=None):
+    """Pure walk-forward. charts = {SYM: daily bars}. For each liquid session D with at least max(horizons)
+    sessions after it (and on or before end): the features use bars up to D only; every grid variant that
+    matches records which level the next sessions reached first (target 1 or the invalidation = base low;
+    both inside one bar = ambiguous) and whether the close h sessions later is above D's close.
+    'baseline' = every liquid session, same levels; 'drawdown_only' = R1 alone, per drawdown value.
+    Signals dated before split are 'train', the rest 'test'. -> summary."""
+    hmax = max(horizons)
+    grid = prof["grid"]
+    variants = [(d, w) for d in grid["drawdown_pct"] for w in grid["stabilization_weeks"]]
+    periods_ = ("train", "test")
+    out = {p: {"baseline": _blank(horizons),
+               "drawdown_only": {d: _blank(horizons) for d in grid["drawdown_pct"]},
+               "variants": {"%s/%s" % v: _blank(horizons) for v in variants}} for p in periods_}
+    prev_on = {}
+    first_date, last_date = None, None
+    for sym in sorted(charts):
+        bars = charts[sym]
+        if len(bars) <= hmax + 1:
+            continue
+        ch = Chart(bars, prof)
+        prev_on = {}
+        for i in range(len(bars) - hmax):
+            b = bars[i]
+            if end and b["date"] > end:
+                break
+            f = ch.features(i)
+            liquid = b["c"] >= min_price and (b["v"] or 0) >= min_volume
+            if f is None or not liquid:
+                prev_on = {}
+                continue
+            p = "train" if split and b["date"] < split else "test"
+            future = bars[i + 1:i + 1 + hmax]
+            ev, day = (scan.forward_outcome(f["targets"][0], f["invalidation"], future) if f["targets"]
+                       else (None, None))
+            first_date = min(first_date or b["date"], b["date"])
+            last_date = max(last_date or b["date"], b["date"])
+            _add(out[p]["baseline"], f, ev, day, future, horizons, False)
+            now_on = {}
+            for d in grid["drawdown_pct"]:
+                if f["drawdown_pct"] is not None and f["drawdown_pct"] >= d:
+                    _add(out[p]["drawdown_only"][d], f, ev, day, future, horizons, False)
+            for d, w in variants:
+                if matches(f, prof, d, w):
+                    k = "%s/%s" % (d, w)
+                    now_on[k] = True
+                    _add(out[p]["variants"][k], f, ev, day, future, horizons, not prev_on.get(k))
+            prev_on = now_on
+    return {"horizons": list(horizons), "split": split.isoformat() if split else None,
+            "first_signal_date": first_date.isoformat() if first_date else None,
+            "last_signal_date": last_date.isoformat() if last_date else None, "periods": out}
+
+
+def _pc(x, n):
+    return "%5.1f%%" % (100.0 * x / n) if n else "   n/a"
+
+
+def print_history(summary, show_h=(5, 20, 60, 105)):
+    for p in ("train", "test"):
+        P = summary["periods"][p]
+        print("\n%s (%s): T = target 1 first, I = invalidation (base low) first, up = close above the signal "
+              "close h sessions later." % (p.upper(), ("signals before %s" % summary["split"]) if p == "train"
+                                          else ("signals from %s" % summary["split"])))
+        head = "%-22s %8s %8s %13s " % ("rule", "signals", "episodes", "avg T% / I%") + " ".join(
+            "| %4dd  T      I      up   " % h for h in show_h)
+        print(head)
+
+        def line(name, acc):
+            n = acc["n"] - acc["no_target"]
+            cells = []
+            for h in show_h:
+                x = acc["h"][h]
+                cells.append("| %s %s %s" % (_pc(x["trigger"], n), _pc(x["invalidation"], n),
+                                             _pc(x["above_close"], acc["n"])))
+            dist = ("+%.1f / -%.1f" % (acc["target_pct_sum"] / n, acc["inval_pct_sum"] / n)) if n else "n/a"
+            print("%-22s %8s %8s %13s " % (name, "{:,}".format(acc["n"]), "{:,}".format(acc["episodes"]) if
+                                           acc["episodes"] else "-", dist) + " ".join(cells))
+        line("baseline (all days)", P["baseline"])
+        for d, acc in sorted(P["drawdown_only"].items(), key=lambda kv: float(kv[0])):
+            line("drawdown >= %s%% only" % d, acc)
+        for k, acc in sorted(P["variants"].items(), key=lambda kv: tuple(float(x) for x in kv[0].split("/"))):
+            d, w = k.split("/")
+            line("dd %s%% / %s wk" % (d, w), acc)
+
+
+def cmd_history(a):
+    t0 = time.time()
+    now = scan.parse_now(a.now)
+    prof = load_profile(a.profile)
+    last = scan.last_complete_session(now)
+    if a.daily_offline:
+        data, _ = scan.load_offline(a.daily_offline)
+        symbols = sorted(data)
+        if a.symbols or a.watchlist:
+            want = set(scan.read_symbols(a))
+            symbols = [s for s in symbols if s in want]
+    else:
+        symbols = scan.read_symbols(a)
+        cache = None if a.no_cache else scan.Cache(a.cache_dir, last.isoformat())
+        scan.progress(a, "v8 daily charts (%s) for %s symbols, cache %s..." % (
+            a.range, "{:,}".format(len(symbols)), "on" if cache else "off"))
+        data, _, _ = scan.fetch_daily_charts(symbols, a.range, a.pause, cache, a, label="v8 " + a.range)
+    charts = {}
+    for s in symbols:
+        if s in data:
+            try:
+                charts[s] = scan.daily_bars(data[s], now)
+            except scan.ScanError:
+                pass
+    split = _dt.date.fromisoformat(a.split) if a.split else None
+    end = _dt.date.fromisoformat(a.end) if a.end else None
+    summ = history(charts, prof, tuple(int(x) for x in a.horizons.split(",")), split, a.min_price, a.min_volume,
+                   end)
+    doc = {"created_by": "trader-scanner", "mode": "bottom-history", "category": "BOTTOM_REVERSAL",
+           "created_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "charts": len(charts),
+           "last_session": last.isoformat(), "profile": prof, "range": a.range,
+           "note": "Counts of which level came first and of closes above the signal close, not returns and not "
+                   "a forecast. Survivorship: today's listed stocks only.", "summary": summ}
+    if not a.no_write:
+        scan.write_json(a.out, json.loads(json.dumps(doc, default=str)))
+    if a.json:
+        print(json.dumps(doc, indent=2, default=str))
+        return 0
+    print("BOTTOM_REVERSAL history, profile %s: %d charts, daily bars through %s; signals %s to %s; every signal "
+          "has %d sessions after it." % (prof["name"], len(charts), last, summ["first_signal_date"],
+                                         summ["last_signal_date"], max(summ["horizons"])))
+    print("Walk-forward: the rule and the levels use bars up to the signal day only. An open past a level settles "
+          "that day; both levels inside one bar = ambiguous.")
+    print_history(summ, tuple(h for h in (5, 20, 60, 105) if h in summ["horizons"]) or tuple(summ["horizons"]))
+    if not a.no_write:
+        print("\nWrote %s (every horizon: %s)." % (a.out, ", ".join(str(h) for h in summ["horizons"])))
+    print("Counts, not returns and not a forecast. Today's listed stocks only (delisted ones are missing). "
+          "Fundamentals and the pre-market are not replayed. (%.0f s)" % (time.time() - t0))
+    return 0
+
+
+# ---------------------------------------------------------------- daily report
+
+def cmd_report(a):
+    """The daily Markdown report from trader/swing.json and trader/bottom.json: each top N with Finviz links,
+    and a TOP 3 section per category that Claude fills after reading the news and the filings."""
+    lines = []
+    for path, title in ((a.swing, "SWING (2-5 sessions)"), (a.bottom, "BOTTOM_REVERSAL (up to 5 months)")):
+        if not os.path.exists(path):
+            lines += ["## %s" % title, "", "%s does not exist: run the scan first." % path, ""]
+            continue
+        with open(path, encoding="utf-8") as fh:
+            doc = json.load(fh)
+        hits = doc.get("hits", [])[:a.top]
+        lines += ["## %s: top %d of %d" % (title, len(hits), len(doc.get("hits", []))), "",
+                  "%s. Premarket: %s. Order: %s." % (doc.get("as_of"), "checked" if doc.get("premarket_checked")
+                                                     else (doc.get("premarket_note") or "not checked"),
+                                                     doc.get("rank_rule"))]
+        if doc.get("mode") == "swing":
+            body = [(r["rank"], scan.ticker_link(r["symbol"]), scan.money(r["close"]),
+                     "%s (%+.2f%%)" % (scan._p(r["trigger_level"]), r["to_trigger_pct"]),
+                     "%s (%.2f%%)" % (scan._p(r["invalidation_level"]), r["to_invalidation_pct"]),
+                     ("%s %+.2f%% %s" % (scan.money(r["pm_price"]), r["gap_pct"], r["pm_status"]))
+                     if r.get("pm_price") is not None else r["pm_status"],
+                     ", ".join(scan.SWING_LABEL[t] for t in r["setups"])) for r in hits]
+            lines += scan.md_table(["#", "Ticker", "Close", "Trigger", "Invalidation", "Pre-market", "Setups"], body)
+        else:
+            lines += table(hits)
+        lines += ["### TOP 3", "", "(Claude: after /trader-news and the filings for the top 10.)", ""]
+    text = "\n".join(lines)
+    if not a.no_write:
+        os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
+        with open(a.out, "w", encoding="utf-8") as fh:
+            fh.write(text + "\n")
+    print(text)
+    if not a.no_write:
+        print("Wrote %s." % a.out)
+    return 0
+
+
+def add_parsers(sub, common, swing_common):
+    p = sub.add_parser("bottom", help="BOTTOM_REVERSAL: deeply fallen charts turning up, holds up to 5 months")
+    common(p, 5.0, 1000000)
+    swing_common(p)
+    p.set_defaults(out="trader/bottom.json", range="10y")
+    p.add_argument("--drawdown-pct", type=float, help="R1 for this run (profile: %s)" %
+                   BOTTOM_PROFILE["drawdown"]["min_pct"])
+    p.add_argument("--stabilization-weeks", type=float, help="R2 for this run (profile: %s)" %
+                   BOTTOM_PROFILE["stabilization"]["weeks"])
+    p.add_argument("--pm-offline", metavar="PATH")
+    p.add_argument("--sec-offline", metavar="DIR", help="company_tickers.json and companyfacts-CIK*.json")
+    p.add_argument("--user-agent", help="SEC User-Agent (default: SEC_USER_AGENT or sec_user_agent in the config)")
+    p.add_argument("--config", default="trader/config.json")
+    p.add_argument("--at", help="cut the pre-market clock at this New York time, HH:MM")
+    p = sub.add_parser("bottom-history", help="BOTTOM_REVERSAL walk-forward: every grid variant, train vs test")
+    common(p, 5.0, 1000000)
+    swing_common(p)
+    p.set_defaults(out="trader/bottom-history.json", range="10y")
+    p.add_argument("--horizons", default=",".join(str(h) for h in HORIZONS))
+    p.add_argument("--split", default=DEFAULT_SPLIT, help="first test-period date (%s)" % DEFAULT_SPLIT)
+    p.add_argument("--end", help="last signal date, YYYY-MM-DD")
+    p = sub.add_parser("report", help="the daily Markdown report: swing and bottom top N with Finviz links")
+    p.add_argument("--swing", default="trader/swing.json")
+    p.add_argument("--bottom", default="trader/bottom.json")
+    p.add_argument("--top", type=int, default=10)
+    p.add_argument("--out", default="trader/report.md")
+    p.add_argument("--no-write", action="store_true")
+    return {"bottom": cmd_bottom, "bottom-history": cmd_history, "report": cmd_report}

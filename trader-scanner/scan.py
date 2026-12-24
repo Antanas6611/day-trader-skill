@@ -2246,7 +2246,7 @@ def cmd_swing_history(a):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="Chart Scanner (trader-scanner): daily setups, pre-market gappers, opening-range breakouts and 2 to 5 day swing setups.")
+    ap = argparse.ArgumentParser(description="Chart Scanner (trader-scanner): daily setups, pre-market gappers, opening-range breakouts, 2 to 5 day swing setups and BOTTOM_REVERSAL (holds up to 5 months).")
     sub = ap.add_subparsers(dest="cmd")
 
     p = sub.add_parser("universe", help="download Nasdaq Trader's lists -> trader/universe.txt")
@@ -2319,13 +2319,19 @@ def main(argv=None):
     p.add_argument("--start", help="first signal date, YYYY-MM-DD")
     p.add_argument("--end", help="last signal date, YYYY-MM-DD")
     p.add_argument("--events", action="store_true", help="also write every signal and its outcome")
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import bottom  # BOTTOM_REVERSAL lives in bottom.py; it only reads this file's helpers
+    import types
+    bottom.scan = sys.modules.get(__name__) or types.SimpleNamespace(**globals())  # this very module's helpers
+    extra = bottom.add_parsers(sub, common, swing_common)
     a = ap.parse_args(argv)
     if not a.cmd:
         ap.print_help()
         return 1
     try:
         return {"universe": cmd_universe, "daily": cmd_daily, "orb": cmd_orb,
-                "premarket": cmd_premarket, "swing": cmd_swing, "swing-history": cmd_swing_history}[a.cmd](a)
+                "premarket": cmd_premarket, "swing": cmd_swing, "swing-history": cmd_swing_history,
+                **extra}[a.cmd](a)
     except ScanError as e:
         print("scan.py: %s" % e, file=sys.stderr)
         return 1

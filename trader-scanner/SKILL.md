@@ -10,14 +10,20 @@ description: >-
   intraday opening-range breakout scan on 5-minute bars, then writes
   trader/watchlist.json for trader-news and trader-entry. A separate swing
   mode finds 2 to 5 day long setups on daily bars across the whole universe,
-  then reads their pre-market, and writes trader/swing.json. Free Yahoo data,
+  then reads their pre-market, and writes trader/swing.json. A BOTTOM_REVERSAL
+  mode finds deeply fallen stocks turning up (monthly, weekly and daily bars,
+  support and resistance, SEC fundamentals shown) for holds of up to five
+  months and writes trader/bottom.json; a daily report puts both top 10s
+  together. Free Yahoo data,
   bar by bar. Use when the user says "scan the market", "find me setups",
   "what is breaking out", "opening range breakouts", "scan for bull flags",
   "oversold stocks", "pre-market scan", "pre-market gappers", "gap up",
   "pre-market movers", "swing scan", "swing trades", "2 to 5 day setups",
+  "bottom reversal", "fallen stocks", "beaten-down stocks", "recovery
+  candidates", "daily report",
   "build my watchlist", "what should I
   look at today", or at the start of a trading day before /trader-news.
-argument-hint: "[universe | daily | premarket | orb | swing | swing-history] [--at HH:MM]"
+argument-hint: "[universe | daily | premarket | orb | swing | swing-history | bottom | bottom-history | report] [--at HH:MM]"
 ---
 
 # trader-scanner
@@ -42,6 +48,10 @@ python3 "${CLAUDE_SKILL_DIR}/scan.py" orb --watchlist trader/watchlist.json --js
 python3 "${CLAUDE_SKILL_DIR}/scan.py" swing                          # 2 to 5 day swing, any time -> trader/swing.json
 python3 "${CLAUDE_SKILL_DIR}/scan.py" swing --profile my.json --earnings earnings.json
 python3 "${CLAUDE_SKILL_DIR}/scan.py" swing-history --limit 500      # walk-forward check -> trader/swing-history.json
+python3 "${CLAUDE_SKILL_DIR}/scan.py" bottom                         # BOTTOM_REVERSAL, holds up to 5 months -> trader/bottom.json
+python3 "${CLAUDE_SKILL_DIR}/scan.py" bottom --drawdown-pct 40 --stabilization-weeks 2
+python3 "${CLAUDE_SKILL_DIR}/scan.py" bottom-history                 # every grid variant, train vs test -> trader/bottom-history.json
+python3 "${CLAUDE_SKILL_DIR}/scan.py" report                         # swing + bottom top 10 -> trader/report.md
 ```
 
 Flags: `--min-price 5` and `--min-volume` (daily 1,000,000, orb 0),
@@ -60,6 +70,10 @@ reason is one plain line).
 | `trader/config.json` | read by `orb`: `no_entries_after` (default 15:30) |
 | `trader/swing.json` | written by `swing` only, never `trader/watchlist.json`: `hits[]` (with `level` = the trigger) and `invalidated[]` |
 | `trader/swing-history.json` | written by `swing-history`: counts of which level came first |
+| `trader/bottom.json` | written by `bottom` only (never swing.json or watchlist.json): `hits[]` and `invalidated[]` |
+| `trader/bottom-history.json` | written by `bottom-history`: every grid variant, train and test, every horizon |
+| `trader/report.md` | written by `report`: the swing and bottom top 10 tables, TOP 3 sections for Claude |
+| `trader/config.json` | `sec_user_agent` ("Your Name you@example.com", your real name and email) for `bottom`'s fundamentals; the placeholder counts as none |
 | `trader/cache/` | swing's daily data, one file per request, keyed by the last complete session |
 
 ## The universe
@@ -285,6 +299,61 @@ P&L. There is no free pre-market history, so stage 3 is not replayed.
   Yahoo sends them.
 - Stage 2 is one request a chart: on a broad day it takes minutes, the cache
   makes the second run fast.
+
+## BOTTOM_REVERSAL (deeply fallen, turning up; holds up to 5 months, long only)
+
+Code in `bottom.py` (the swing mode is untouched). The whole selection is
+code; every number is a key of `BOTTOM_PROFILE` ("trial", override with
+`--profile FILE`, or `--drawdown-pct` / `--stabilization-weeks` for one run).
+
+1. Stage 1: the whole universe, spark daily closes (the swing mode's cached
+   request): the $5 / 1,000,000-share floors and a close from the last
+   complete session.
+2. Stage 2: every liquid chart, its v8 daily chart over 10 years (cached).
+   Weekly (Monday-Friday) and monthly bars are built from it; the current
+   week and month are to date and end at the last complete session.
+3. The rule, all on bars up to the last complete session:
+   - R1 drawdown: last close at least `drawdown.min_pct` (30) below the
+     highest high of the last 756 sessions (about 3 years; 252 at least).
+   - R2 stabilization: the 252-session low (the base low) is at least
+     `stabilization.weeks` (4) weeks old.
+   - R3 reversal, at least `signals.min_count` (1) of: weekly close above the
+     10-week average; a weekly higher low (latest confirmed weekly pivot low
+     above the one before, not broken since); last month's RSI 14 (monthly
+     closes) under 30 and this month's above it; daily MA20 above MA50.
+   - R5 levels: weekly pivots (3 weeks each side, counted only once
+     confirmed) over 5 years, merged within 3 %. Targets = the levels above
+     the close, nearest first (up to 3). Thesis invalidation = the base low.
+4. Fundamentals for every match from SEC XBRL (needs `sec_user_agent`):
+   revenue TTM vs a year earlier, net income TTM, free cash flow TTM
+   (operating cash flow minus capex), debt vs a year earlier, cash. Red flags
+   (revenue down, net loss, FCF negative, debt up) are shown and used in the
+   order, never to drop a chart. Missing numbers say n/a.
+5. Pre-market state (4:05-9:30 AM ET), as in swing; a pre-market price under
+   the base low is listed apart as invalidated.
+6. Order, no weighted score: most reversal signs, then fewest known red flags
+   (then fewest missing), then largest reward:risk to target 1, then dollars
+   traded. A bigger drawdown alone never ranks a chart higher.
+
+`bottom-history` replays every variant of the grid (drawdown 15/20/30/40/50 %
+x stabilization 1/2/4/8 weeks) walk-forward on 10 years: for horizons 2, 3, 5,
+20, 40, 60 and 105 sessions it counts which level came first (target 1 or the
+base low; both inside one bar = ambiguous) and how often the close h sessions
+later is above the signal close, against a baseline (every liquid session,
+same levels) and "drawdown only". Signals before `--split` (2023-01-01) are
+the train period, the rest the test period: pick on train, check on test.
+Counts, not returns. Today's listed stocks only (delisted fallen stocks are
+missing, which flatters a bottom rule), signals overlap (episodes = first
+day of a run), fundamentals and the pre-market are not replayed.
+
+`report` writes `trader/report.md`: the swing top 10 and the BOTTOM_REVERSAL
+top 10, every ticker a Finviz link, and a TOP 3 section per category. Claude
+fills the TOP 3 only from the listed charts, after /trader-news, the filings
+(/trader-analyst) and the fundamentals: why it fell, valuation, catalysts,
+the risk that the business keeps getting worse, a holding period of its own
+(up to 5 months), price targets from the listed resistance levels and the
+conditions that end the thesis (at least: a weekly close under the base low).
+trader-exit, trader-timemachine and trader-risk stay day-trade tools.
 
 ## The opening-range breakout scan (during the session)
 
