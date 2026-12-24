@@ -2003,7 +2003,9 @@ def cmd_swing(a):
             raise ScanError("offline pre-market replay: give --now \"YYYY-MM-DD HH:MM\"")
         day, cutoff = premarket_window(now, at, explicit)
     except ScanError as e:
-        pm_note = str(e)
+        pm_note = re.sub(r" Run (premarket|orb) .*$", "", str(e)) + (
+            " Run swing again from 4:05 to 9:30 AM ET for the pre-market states; the daily stages come from "
+            "the cache.")
     if day is not None and rows:
         if a.pm_offline:
             pmdata, _ = load_offline(a.pm_offline)
