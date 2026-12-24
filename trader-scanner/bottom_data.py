@@ -87,17 +87,45 @@ _SUFFIX = re.compile(r"\b(inc|incorporated|corp|corporation|co|company|ltd|limit
                      r"the|class [a-c]|common stock|ordinary shares)\b\.?", re.I)
 _GENERIC = {"american", "first", "united", "national", "general", "global", "international", "new", "north",
             "south", "west", "east", "capital", "financial", "energy", "bank", "royal"}
-_DEAL_TARGET = (r"(?:to acquire|acquires|acquiring|acquisition of|to buy|buys|agrees? to buy|purchase of|"
-                r"takeover (?:of|bid for)|bid for|offer for|buyout of|to take)\s+(?:\w+\s+){0,2}?(?:{n})\b")
-_DEAL_SELF = (r"\b(?:{n})\b[^.;:|]{0,80}?\b(?:to be acquired|agree[sd]? to be acquired|agrees? to (?:a )?sale|"
-              r"to go private|go[- ]private|take[- ]private|to be taken private|(?:enters?|entered) into (?:a )?"
-              r"(?:definitive )?(?:merger|acquisition) agreement|to merge with|agrees? to merge|proposed acquisition|"
-              r"shareholders? (?:approve|vote))")
+# Titles only (summaries are long and name other companies). "X to acquire Y" is a deal for Y, not X;
+# "X to acquire Y's assets/unit" is not a deal for the whole of Y; "time to buy Y" is advice, not a deal.
+_DEAL_TARGET = (r"\b(?:to acquire|acquires|acquiring|agrees? to acquire|offer to acquire|proposal to acquire|"
+                r"bid to acquire|to buy out|buyout of|takeover of|takeover bid for|tender offer for|"
+                r"(?:cash |all-cash )?offer for|bid for|deal to acquire|to take)\s+(?:{n})\b(?![\w .&-]{0,30}['\u2019]s\b)"
+                r"(?!\s+(?:stake|shares? in))")
+_DEAL_SELF = (r"\b(?:{n})\b[^.;:|]{0,80}?\b(?:to be acquired|agrees? to be acquired|agreement to be acquired|"
+              r"to be bought|agrees? to (?:a )?sale to|to go private|go[- ]private|take[- ]private|"
+              r"to be taken private|(?:enters?|entered|signs?) (?:into )?(?:a )?(?:definitive )?merger agreement|"
+              r"to merge with|agrees? to merge|shareholders? (?:approve|vote for) (?:the )?(?:proposed )?"
+              r"(?:merger|acquisition|sale)|(?:receives?|draws?|rejects?) (?:a |an )?(?:takeover |buyout )?"
+              r"(?:bid|offer))")
 _WITHDRAWN = re.compile(r"\b(withdraw[sn]?|withdrew|terminat\w+|scrap\w*|abandon\w*|calls? off|walks? away|"
                         r"rejects?|rejected)\b", re.I)
-_PRICE = re.compile(r"\$\s?(\d{1,4}(?:\.\d{1,2})?)\s*(?:per share|a share|/share|per-share|each)|"
-                    r"\$\s?(\d{1,4}(?:\.\d{1,2})?)(?=\s+(?:proofpoint |cash |all-cash )?(?:acquisition|buyout|"
-                    r"takeover|offer|deal))", re.I)
+_DEAL_OFF = (r"\b(?:{n})\b[^.;:|]{0,60}?\b(?:withdraw\w*|withdrew|terminat\w*|scrap\w*|abandon\w*|calls? off|"
+             r"walks? away from|rejects?|rejected)\b[^.;:|]{0,40}?\b(?:bid|offer|deal|merger|acquisition|takeover)")
+_PRICE = re.compile(r"(?:US)?\$\s?(\d{1,4}(?:\.\d{1,2})?)(?!\s*(?:billion|million|bn|b\b|m\b))\s*(?:"
+                    r"per share|a share|/share|per-share|"
+                    r"(?:in )?(?:all-)?cash\b|(?:(?:take[- ]private|go[- ]private|cash|all-cash|buyout|takeover|"
+                    r"acquisition|tender)\s+)+(?:offer|deal|bid|proposal))", re.I)
+_NOT_DEAL_PRICE = re.compile(r"(fair value|price target|target|estimate|eps|profit|earnings|dividend|loss|"
+                             r"revenue|book value)\b(?:[^.]|\.(?=\d)){0,40}$", re.I)
+
+
+_PROPOSAL = re.compile(r"\b(offer|proposal|proposes?|proposed|bid|reiterates?|reaffirms?|unsolicited|"
+                       r"receives?|draws?|rejects?)\b", re.I)
+_AGREED = re.compile(r"\b(to be acquired|agrees?|agreement|definitive|to go private|go[- ]private|"
+                     r"take[- ]private|to merge|shareholders? (?:approve|vote))\b", re.I)
+
+
+def deal_prices(text):
+    """Per-share prices in text that are not a fair value, a target, earnings or a dividend."""
+    out = []
+    for m in _PRICE.finditer(text):
+        before = text[max(0, m.start() - 45):m.start()]
+        if _NOT_DEAL_PRICE.search(before) or re.search(r"from (?:US)?\$\s?[\d.]+\s+to\s+(?:US)?$", before):
+            continue                       # a fair value / target / earnings, or "from $x to $y" (an estimate moving)
+        out.append(float(m.group(1)))
+    return out
 
 
 def name_tokens(sym, longname):
@@ -113,25 +141,44 @@ def name_tokens(sym, longname):
 
 
 def find_deal(sym, longname, items):
-    """Pure. items = [{title, summary, time}] -> None or {status, price, evidence[]}.
-    A headline counts when it names this company as the one being bought; a withdrawn, rejected or
-    terminated deal headline is recorded as such. The newest relevant headline decides the status."""
+    """Pure. items = [{title, summary, time}] -> None or {status, price, price_mentions, evidence[]}.
+    A title counts when it names this company as the one being bought. status: agreed (a signed or
+    agreed deal: it caps the upside), proposed (an offer, bid or proposal only), withdrawn (the newest
+    relevant title withdraws, terminates or rejects it). price: the per-share deal price most titles and
+    summaries give, never a fair value, target or earnings figure; None when none gives one."""
     n = "|".join(name_tokens(sym, longname))
     t_re = re.compile(_DEAL_TARGET.replace("{n}", n), re.I)
     s_re = re.compile(_DEAL_SELF.replace("{n}", n), re.I)
+    off_re = re.compile(_DEAL_OFF.replace("{n}", n), re.I)
     hits = []
     for it in items:
-        text = "%s. %s" % (it.get("title") or "", it.get("summary") or "")
-        if not (t_re.search(text) or s_re.search(text)):
+        title = it.get("title") or ""
+        off = bool(off_re.search(title))
+        mt, ms = t_re.search(title), s_re.search(title)
+        if not (off or mt or ms):
             continue
-        prices = [float(a or b) for a, b in _PRICE.findall(text)]
-        hits.append({"time": it.get("time"), "title": (it.get("title") or "")[:160],
-                     "withdrawn": bool(_WITHDRAWN.search(it.get("title") or "")), "price": prices[0] if prices else None})
+        said = " ".join(m.group(0) for m in (mt, ms) if m).lower()
+        proposed = bool(_PROPOSAL.search(said)) or bool(_PROPOSAL.search(title)) and not _AGREED.search(title)
+        prices = deal_prices("%s. %s" % (title, it.get("summary") or ""))   # the price may be in the summary
+        hits.append({"time": it.get("time"), "title": title[:160], "withdrawn": off,
+                     "kind": "withdrawn" if off else ("proposed" if proposed else "agreed"), "prices": prices})
     if not hits:
         return None
     hits.sort(key=lambda h: h["time"] or "", reverse=True)
-    price = next((h["price"] for h in hits if h["price"] is not None and not h["withdrawn"]), None)
-    return {"status": "withdrawn" if hits[0]["withdrawn"] else "announced", "price": price, "evidence": hits[:4]}
+    # the price most headlines give (newest first on a tie); none -> None, never guessed
+    count = {}
+    for h in hits:
+        if not h["withdrawn"]:
+            for p in set(h["prices"]):
+                count[p] = count.get(p, 0) + 1
+    price = max(count, key=lambda p: (count[p], -min(k for k, h in enumerate(hits) if p in h["prices"]))) \
+        if count else None
+    # agreed (a signed deal) blocks; a proposal or a bid alone does not; a newer withdrawal ends either
+    status = hits[0]["kind"]
+    if status == "proposed" and any(h["kind"] == "agreed" for h in hits):
+        status = "agreed"
+    return {"status": status, "price": price,
+            "price_mentions": count.get(price, 0) if price else 0, "evidence": hits[:4]}
 
 
 def parse_rss(text):

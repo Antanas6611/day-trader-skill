@@ -622,7 +622,7 @@ def _enrich(rows, ddata, now, last, a, prof):
         r["industry"] = prof_doc.get("industry")
         deal = bd.find_deal(sym, prof_doc.get("longname"), prof_doc.get("headlines") or [])
         r["deal"] = deal
-        r["deal_blocked"] = bool(deal and deal["status"] == "announced")
+        r["deal_blocked"] = bool(deal and deal["status"] == "agreed")
         if deal and deal.get("price"):
             r["deal_upside_pct"] = round((deal["price"] / r["close"] - 1) * 100, 2)
         r["profile_errors"] = prof_doc.get("errors") or []
@@ -646,12 +646,12 @@ def _enrich(rows, ddata, now, last, a, prof):
 
 
 def deal_table(rows, plain=False):
-    hdr = ["Ticker", "Close", "Deal price", "Upside to deal", "Newest headline"]
+    hdr = ["Ticker", "Deal", "Close", "Deal price", "Upside to deal", "Newest headline"]
     body = []
     for r in rows:
         d = r["deal"]
         ev = d["evidence"][0]
-        body.append((scan.ticker_link(r["symbol"]), scan.money(r["close"]),
+        body.append((scan.ticker_link(r["symbol"]), d["status"], scan.money(r["close"]),
                      scan.money(d["price"]) if d.get("price") else "n/a (not in the headlines)",
                      "%+.1f%%" % r["deal_upside_pct"] if r.get("deal_upside_pct") is not None else "n/a",
                      "%s %s" % ((ev.get("time") or "")[:10], ev["title"][:90].replace("|", "/"))))
@@ -835,7 +835,7 @@ def cmd_bottom(a):
         print("INVALIDATED in the pre-market (under the base low), listed apart:")
         print("\n".join(table(invalidated[:a.show], a.plain)))
     if deals:
-        print("PENDING DEAL (an announced acquisition or merger in the headlines; the deal price caps the upside), "
+        print("PENDING DEAL (an agreed acquisition or merger in the headlines; the deal price caps the upside), "
               "listed apart:")
         print("\n".join(deal_table(deals, a.plain)))
     print("Classes: %s. Pending deals listed apart: %d. Dividends: drawdown is price only; the Div column shows "

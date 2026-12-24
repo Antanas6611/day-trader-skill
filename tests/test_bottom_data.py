@@ -35,7 +35,7 @@ class Deals(unittest.TestCase):
     def test_target_named_with_a_price(self):
         d = bd.find_deal("BILL", "BILL Holdings, Inc.", self.items(
             "BILL to be acquired by TPG and Corpay for $63.25 per share in cash"))
-        self.assertEqual(d["status"], "announced")
+        self.assertEqual(d["status"], "agreed")
         self.assertEqual(d["price"], 63.25)
 
     def test_buyer_is_not_the_target(self):
@@ -43,8 +43,20 @@ class Deals(unittest.TestCase):
         self.assertIsNone(bd.find_deal("APP", "AppLovin Corporation", self.items(
             "AppLovin to Acquire Criteo in $1.5 Billion All-Cash Deal")))
         d = bd.find_deal("CRTO", "Criteo S.A.", self.items("AppLovin to Acquire Criteo in $1.5 Billion All-Cash Deal"))
-        self.assertEqual(d["status"], "announced")
+        self.assertEqual(d["status"], "agreed")
         self.assertIsNone(d["price"])           # $1.5 billion is not a per-share price
+
+    def test_offer_alone_is_proposed_and_fair_value_is_not_a_deal_price(self):
+        d = bd.find_deal("VNDA", "Vanda Pharmaceuticals Inc.", self.items(
+            "Bausch Health Reaffirms Proposal to Acquire Vanda Pharmaceuticals for $7.00 per Share"))
+        self.assertEqual((d["status"], d["price"]), ("proposed", 7.0))
+        self.assertEqual(bd.deal_prices("fair value estimate has shifted from US$3.84 to US$4.41 per share, "
+                                        "against the agreed US$6.05 take private offer"), [6.05])
+
+    def test_asset_sale_and_advice_are_not_deals(self):
+        self.assertIsNone(bd.find_deal("BSX", "Boston Scientific Corporation", self.items(
+            "Merit Medical to Acquire Boston Scientific's Embolization Coil Assets")))
+        self.assertIsNone(bd.find_deal("TREX", "Trex Company, Inc.", self.items("Is It Too Late To Buy Trex Stock?")))
 
     def test_withdrawn_newest_decides(self):
         d = bd.find_deal("GFI", "Gold Fields Limited", self.items(
