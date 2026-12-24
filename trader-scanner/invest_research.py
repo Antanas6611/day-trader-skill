@@ -47,7 +47,7 @@ LABEL_LT = {
     "earnings_yield": "Pelno pajamingumas (grynasis pelnas TTM / rinkos vertė, = 1/P/E)",
     "fcf_yield": "Laisvo pinigų srauto pajamingumas (FCF TTM / rinkos vertė)",
     "book_to_price": "Buhalterinė vertė / rinkos vertė (= 1/P/B)",
-    "sales_to_price": "Pajamos TTM / rinkos vertė (= 1/P/S)",
+    "sales_to_price": "S/P = pajamos TTM / rinkos vertė (atvirkštinis P/S; didesnis S/P = mažesnis P/S)",
     "ebit_to_ev": "Veiklos pelnas TTM / įmonės vertė (EV = rinkos vertė + skola - grynieji)",
     "dividend_yield": "Dividendų pajamingumas (išmokėti dividendai TTM / rinkos vertė)",
     "payout_ratio": "Išmokų dalis (dividendai / grynasis pelnas; mažiau = saugiau)",
@@ -523,6 +523,43 @@ def forward(px, k, horizons, cost=COST):
     return out
 
 
+# ---------------------------------------------------------------- data checks (shown, never a filter)
+
+STALE_REPORT_DAYS = 200      # a TTM ending more than ~6.5 months ago: the next 10-Q is late or missing
+FLAG_LT = {
+    "stale_report": "pasenusi ataskaita (TTM baigėsi > 200 d. prieš datą)",
+    "fcf_above_revenue": "FCF didesnis už pajamas (tikrinti pinigų srautų ataskaitą)",
+    "fcf_far_above_income": "FCF > 3x grynojo pelno (galimi vienkartiniai srautai)",
+    "cash_in_loss": "teigiamas FCF esant grynajam nuostoliui (tikrinti)",
+    "revenue_jump": "pajamos per metus daugiau nei padvigubėjo (įsigijimas ar vienkartinės pajamos?)",
+    "shares_from_diluted": "rinkos vertė iš svertinio akcijų skaičiaus",
+}
+
+
+def data_flags(fu, as_of, cap_note=None):
+    """Pure. Reasons to check a row's numbers by hand. Codes only, the row stays."""
+    out = []
+    if not fu:
+        return out
+    end = fu.get("revenue_end") or fu.get("net_income_end")
+    if end and (as_of - _d(end)).days > STALE_REPORT_DAYS:
+        out.append("stale_report")
+    rev, ni = fu.get("revenue"), fu.get("net_income")
+    fcf = (fu["ocf"] - fu["capex"]) if fu.get("ocf") is not None and fu.get("capex") is not None else fu.get("ocf")
+    if fcf is not None and rev and rev > 0 and fcf > rev:
+        out.append("fcf_above_revenue")
+    if fcf is not None and ni is not None and ni > 0 and fcf > 3 * ni:
+        out.append("fcf_far_above_income")
+    if fcf is not None and ni is not None and ni < 0 < fcf and fcf > abs(ni):
+        out.append("cash_in_loss")
+    ago = fu.get("revenue_ago")
+    if rev and ago and ago > 0 and rev > 2 * ago:
+        out.append("revenue_jump")
+    if cap_note and "diluted" in cap_note:
+        out.append("shares_from_diluted")
+    return out
+
+
 # ---------------------------------------------------------------- records
 
 def month_starts(dates, start, end):
@@ -553,7 +590,10 @@ def records(companies, pxs, sym_cik, prof, bottom, start, end, horizons=HORIZONS
         ks = month_starts(px.d, start, end)
         if not ks:
             continue
-        ch = bottom.Chart(px.bars(), prof)
+        bars = px.bars()
+        ch = bottom.Chart(bars, prof)
+        import flow_research as fr
+        fcache = fr.prepare(bars)
         snaps = {}
         for k in ks:
             if px.raw_close(k) < MIN_PRICE:
@@ -569,7 +609,8 @@ def records(companies, pxs, sym_cik, prof, bottom, start, end, horizons=HORIZONS
             if key not in snaps:
                 snaps[key] = fundamentals(snapshot(co, day), px.d[k])
             fu = snaps[key]
-            cap = market_cap(px, k, fu)
+            why = []
+            cap = market_cap(px, k, fu, why)
             m = metrics(fu, cap, px.div_yield(k), is_financial((sic or {}).get(cik)))
             fw = forward(px, k, horizons)
             if not fw:
@@ -579,7 +620,16 @@ def records(companies, pxs, sym_cik, prof, bottom, start, end, horizons=HORIZONS
             lo_since = min(px.l[max(0, k - 755):k + 1][px.h[max(0, k - 755):k + 1].index(hi3):] or [px.c[k]])
             rec = None if hi3 == lo_since else (px.c[k] - lo_since) / (hi3 - lo_since)
             f = ch.features(k) if k >= 260 else None
+            fl = fr.features(bars, {}, [], k, fcache) or {}
+            inval = f["invalidation"] if f is not None else None
+            failed = {}
+            for h in fw:
+                failed[h] = (min(px.l[k + 1:k + h + 1]) < inval) if inval else None
+            lo52 = min(px.l[max(0, k - 251):k + 1])
             out.append({"sym": sym, "date": px.d[k], "mcap": cap, "m": {x: m.get(x) for x in DIRECTION},
+                        "flow": {x: fl.get(x) for x in ("cmf60", "obv_flow20", "mfi14")}, "failed": failed,
+                        "rise52": (px.c[k] / lo52 - 1) if lo52 else None,
+                        "flags": data_flags(fu, px.d[k], why[0] if why else None),
                         "payer": m["payer"], "financial": m["financial"], "drawdown": dd, "recovered": rec, "history3y": k >= 755,
                         "bottom": bool(f is not None and bottom.matches(f, prof)), "out": fw})
     return out
@@ -688,7 +738,14 @@ def study_metric(months, metric, h, sign, payers_only=False, min_n=30):
     if len(ics) < 12:
         return None
     lag = max(1, int(math.ceil(h / 21.0)))
+    nonov = []
+    for off in range(lag):                    # months `lag` apart do not overlap at all: the weakest offset
+        sub = [x for k, x in enumerate(ics) if k % lag == off]
+        if len(sub) >= 8 and st.pstdev(sub) > 0:
+            nonov.append(st.mean(sub) / (st.pstdev(sub) / math.sqrt(len(sub))))
     return {"months": len(ics), "ic_mean": round(st.mean(ics), 4), "ic_t": _r(nw_t(ics, lag), 2),
+            "ic_t_2lag": _r(nw_t(ics, 2 * lag), 2) if len(ics) > 2 * lag + 2 else None,
+            "ic_t_nonoverlap_min": _r(min(nonov, key=abs), 2) if nonov else None,
             "ic_pos_pct": round(100.0 * sum(1 for x in ics if x > 0) / len(ics), 1),
             "q5_q1_pct": round(100 * st.mean(spreads), 2), "q5_q1_t": _r(nw_t(spreads, lag), 2),
             "q5_excess_pct": round(100 * st.mean(q5_excess), 2),
@@ -769,10 +826,10 @@ def _study_job(job):
         CONTEXTS = saved
 
 
-def cmd_invest_research(a, scan, bottom):
+def build_records(a, scan, bottom):
+    """-> (records sorted by date and symbol, status counts, start, end). Workers read cached files."""
     import multiprocessing as mp
     import os
-    t0 = time.time()
     folder = a.invest_dir
     prof = bottom.load_profile(a.profile)
     syms = scan.read_symbols(a)
@@ -791,6 +848,13 @@ def cmd_invest_research(a, scan, bottom):
             if (k + 1) % 500 == 0:
                 scan.progress(a, "  records: %d of %d symbols (%d records)" % (k + 1, len(jobs), len(recs)))
     recs.sort(key=lambda r: (r["date"], r["sym"]))
+    return recs, status, start, end
+
+
+def cmd_invest_research(a, scan, bottom):
+    import multiprocessing as mp
+    t0 = time.time()
+    recs, status, start, end = build_records(a, scan, bottom)
     if getattr(a, "dump", None):
         import pickle
         with open(a.dump, "wb") as fh:

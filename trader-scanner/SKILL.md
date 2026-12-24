@@ -56,6 +56,9 @@ python3 "${CLAUDE_SKILL_DIR}/scan.py" bottom-av                      # today's A
 python3 "${CLAUDE_SKILL_DIR}/scan.py" bottom-stage                   # stage quintiles and old vs new R:R -> trader/bottom-stage.json
 python3 "${CLAUDE_SKILL_DIR}/scan.py" bottom-research                # refinements: trades, costs, MAE/MFE, regimes -> trader/bottom-research.json
 python3 "${CLAUDE_SKILL_DIR}/scan.py" report                         # swing + bottom top 10 -> trader/report.md
+python3 "${CLAUDE_SKILL_DIR}/scan.py" invest                         # VALUE / DIVIDEND / GROWTH / QUALITY, 2-5 months -> trader/invest.json
+python3 "${CLAUDE_SKILL_DIR}/scan.py" invest-research --end 2026-07-01 # the study behind their order -> trader/invest-research.json
+python3 "${CLAUDE_SKILL_DIR}/scan.py" invest-combo                   # FCF/P, S/P x BOTTOM stage x money flow -> trader/invest-combo.json
 ```
 
 Flags: `--min-price 5` and `--min-volume` (daily 1,000,000, orb 0),
@@ -493,6 +496,20 @@ than 120 days older than the newest balance sheet, weighted diluted shares not c
 reported count, a gross profit from a cost line under 5 % of revenue, and for SEC SIC 6000-6799 (banks,
 brokers, insurers, REITs) the FCF, sales, gross-profit, debt and current-ratio measures. Values that are
 usually a tagging problem (FCF margin over 100 %, FCF yield over 50 % ...) carry a warning sign, never a drop.
+
+Each row also carries `data_flags` (stale report, FCF above revenue, FCF over 3x net income, positive FCF in a
+net loss, revenue more than doubled, market value from diluted shares) and, for QUALITY, `stability_risks`
+(negative equity, debt / equity > 2, interest cover < 1.5, current ratio < 1, negative FCF, net loss, net debt
+> 3x FCF): conventional reading points used only to write the warning text. VALUE shows S/P (sales / market
+value) and P/S beside it; DIVIDEND keeps the yield and the FCF cover apart and adds a by-yield view for
+comparison only.
+
+`python3 scan.py invest-combo` (research only) tests, after a fall, FCF/P or S/P in the top 40 % with the early
+stage (< 25 % of the fall recovered), the BOTTOM_REVERSAL match and CMF 60 / OBV 20 / MFI 14 in the top 40 %
+(accumulation) or bottom 40 % (distribution), groups fixed in advance, at 20/40/60/105 sessions: excess return
+over all fallen stocks of the same months (Newey-West t with lag ceil(h/21) and twice that, and a t from
+non-overlapping months), MAE, failed bottoms (a low under the base low), market up / down (SPY vs its 200-day
+average), train 2011-2018 / test 2019-2026, and again without the flagged rows. Nothing in it changes a list.
 
 `python3 scan.py invest-research` is the study behind the orders: monthly samples 2011-2026 of every listed
 stock with SEC facts (144,662), total return from the next open after 0.2 % costs at 20/40/60/105 sessions,

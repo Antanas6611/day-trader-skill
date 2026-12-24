@@ -1599,6 +1599,16 @@ def add_parsers(sub, common, swing_common):
     p.add_argument("--processes", type=int, default=4)
     p.add_argument("--end", help="last month start to use (YYYY-MM-DD; default today)")
     p.add_argument("--dump", metavar="FILE", help="also write the monthly records (pickle) for follow-up checks")
+    p = sub.add_parser("invest-combo", help="research: FCF/P and S/P combined with the BOTTOM stage and money "
+                                            "flow (CMF 60, OBV 20, MFI 14) after a fall; groups fixed in advance")
+    common(p, 5.0, 1000000)
+    swing_common(p)
+    p.set_defaults(out="trader/invest-combo.json")
+    p.add_argument("--invest-dir", default="trader/cache/invest")
+    p.add_argument("--processes", type=int, default=4)
+    p.add_argument("--end", help="last month start to use (YYYY-MM-DD; default today)")
+    p.add_argument("--load", metavar="FILE", help="read records written by invest-research --dump")
+    p.add_argument("--dump", metavar="FILE", help="(unused)")
     p = sub.add_parser("bottom-av", help="BOTTOM_REVERSAL: today's Alpha Vantage share for the candidates of "
                                          "trader/bottom.json (daily limit, store kept across days)")
     p.add_argument("--bottom", default="trader/bottom.json")
@@ -1633,4 +1643,5 @@ def add_parsers(sub, common, swing_common):
             "flow-research": lambda a_: _flow(a_),
             "invest": lambda a_: __import__("invest").cmd_invest(a_, scan, sys.modules[__name__]),
             "invest-research": lambda a_: __import__("invest_research").cmd_invest_research(
-                a_, scan, sys.modules[__name__])}
+                a_, scan, sys.modules[__name__]),
+            "invest-combo": lambda a_: __import__("invest_combo").cmd_invest_combo(a_, scan, sys.modules[__name__])}

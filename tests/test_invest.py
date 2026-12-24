@@ -155,3 +155,60 @@ class DilutedSharesNeedConfirmation(unittest.TestCase):
         fu = {"last_form": "10-Q", "equity_end": "2025-12-31", "shares_diluted": 31.0,
               "shares_diluted_end": "2025-12-31", "shares_out": 342.0, "shares_out_end": "2025-06-30"}
         self.assertAlmostEqual(ir.market_cap(px, 0, fu), 310.0)
+
+
+import invest_combo as ic  # noqa: E402
+import invest as inv  # noqa: E402
+
+
+class DataFlagsAndStability(unittest.TestCase):
+    def test_flags(self):
+        import datetime as dt
+        fu = {"revenue": 100.0, "revenue_ago": 40.0, "net_income": 10.0, "ocf": 150.0, "capex": 5.0,
+              "revenue_end": "2025-01-31"}
+        f = ir.data_flags(fu, dt.date(2026, 1, 2), "share count: weighted average diluted shares")
+        for code in ("stale_report", "fcf_above_revenue", "fcf_far_above_income", "revenue_jump",
+                     "shares_from_diluted"):
+            self.assertIn(code, f)
+        self.assertEqual(ir.data_flags({"revenue": 100.0, "revenue_ago": 90.0, "net_income": 10.0, "ocf": 15.0,
+                                        "capex": 5.0, "revenue_end": "2025-12-31"}, dt.date(2026, 1, 2)), [])
+        self.assertIn("cash_in_loss", ir.data_flags({"net_income": -10.0, "ocf": 30.0, "capex": 1.0},
+                                                    dt.date(2026, 1, 2)))
+
+    def test_stability_risks_missing_adds_nothing(self):
+        self.assertEqual(inv.stability_risks({"equity": None}, {}), [])
+        r = inv.stability_risks({"equity": -1.0, "net_income": -5.0, "debt": 100.0, "cash": 10.0},
+                                {"debt_to_equity": None, "interest_cover": 1.0, "current_ratio": 0.8, "fcf": 20.0})
+        self.assertEqual(r, ["negative_equity", "thin_interest_cover", "low_liquidity", "net_loss",
+                             "net_debt_over_3x_fcf"])
+
+
+class ComboResearch(unittest.TestCase):
+    def test_pct_ranks(self):
+        self.assertEqual(ic.pct_ranks([3, None, 1, 2]), [1.0, None, 0.0, 0.5])
+        self.assertEqual(ic.pct_ranks([1, 1]), [0.5, 0.5])
+
+    def rec(self, sym, dd, fcf, cmf, rec=0.1):
+        return {"sym": sym, "history3y": True, "drawdown": dd, "recovered": rec, "bottom": False,
+                "m": {"fcf_yield": fcf, "sales_to_price": None}, "flow": {"cmf60": cmf, "obv_flow20": None,
+                                                                         "mfi14": None}}
+
+    def test_tag_uses_only_fallen_and_monthly_ranks(self):
+        rs = [self.rec("A", 0.5, 0.10, 0.2), self.rec("B", 0.5, 0.01, -0.2), self.rec("C", 0.1, 0.5, 0.5),
+              self.rec("D", 0.6, None, 0.0, rec=0.4)]
+        got = {r["sym"]: t for r, t in ic.tag(rs)}
+        self.assertNotIn("C", got)                         # not fallen
+        self.assertIn("fcf", got["A"])
+        self.assertNotIn("fcf", got["B"])
+        self.assertNotIn("fcf", got["D"])                  # missing value: no tag, still in the base
+        self.assertIn("cmf_acc", got["A"])
+        self.assertIn("cmf_dist", got["B"])
+        self.assertIn("early", got["A"])
+        self.assertNotIn("early", got["D"])
+
+    def test_nonoverlap_takes_the_weakest_offset(self):
+        series = [(k, 1.0 + (0.5 if k % 2 else -0.5) + 0.01 * k) for k in range(40)]
+        t = ic.nonoverlap_t(series, 2)
+        self.assertIsNotNone(t)
+        self.assertLessEqual(abs(t), max(abs(ic._plain_t([x for k, (_, x) in enumerate(series) if k % 2 == o]))
+                                         for o in (0, 1)))

@@ -27,8 +27,11 @@ INVEST_PROFILE = {
     "name": "trial",
     "research": "invest-research 2026-12-24 (144,662 monthly records, 2011-2026)",
     "evidence_lt": {
-        "VALUE": "FCF pajamingumas: apmokymas IC t 2.6, testas IC t 2.1 (60 sesijų); po kritimo P/S: t 3.0 / 2.0.",
-        "DIVIDEND": "SILPNA: joks dividendų rodiklis nepasiekė t 1.5 apmokyme; FCF padengimas t 1.0 / testas 0.5.",
+        "VALUE": "FCF pajamingumas: apmokymas IC t 2.6, testas IC t 2.1 (60 sesijų); po kritimo S/P (= 1/P/S, "
+                 "didesnis S/P = pigiau): t 3.0 / 2.0.",
+        "DIVIDEND": "SILPNA: joks dividendų rodiklis nepasiekė t 1.5 apmokyme. Padengimas (FCF / dividendai) t 1.0 "
+                    "/ testas 0.5 = išmokos tvarumas; pajamingumas (dividendai / kaina) teste po kritimo buvo "
+                    "neigiamas (t -1.1) = pats savaime ne pranašumas.",
         "GROWTH": "Augimo rodikliai nepadėjo (IC < 0); tarp augančių FCF marža: t 2.7 / testas 2.5.",
         "QUALITY": "FCF marža: t 2.5 / testas 2.6; po kritimo bendrasis pelnas / turtas: t 2.1 / 2.1."},
     "VALUE": {"key": "fcf_yield", "fallen_key": "sales_to_price"},
@@ -49,8 +52,47 @@ SHOW = {
     "DIVIDEND": ["dividend_yield", "payout_ratio", "fcf_dividend_cover", "dividend_growth", "dividend_years"],
     "GROWTH": ["revenue_growth", "revenue_growth_accel", "gross_profit_growth", "net_income_growth",
                "fcf_margin"],
-    "QUALITY": ["roe", "roic", "gross_profitability", "fcf_margin", "debt_to_equity", "interest_cover"],
+    "QUALITY": ["roe", "roic", "gross_profitability", "fcf_margin", "debt_to_equity", "interest_cover",
+                "current_ratio"],
 }
+# Financial-stability readings shown beside QUALITY (and in invest.json for every row). Conventional reading
+# points, used only to WRITE the warning text; nothing is filtered or scored with them.
+STABILITY_LT = {
+    "negative_equity": "neigiama nuosavybė",
+    "high_leverage": "skola / nuosavybė > 2",
+    "thin_interest_cover": "palūkanų padengimas < 1.5",
+    "low_liquidity": "einamasis likvidumas < 1",
+    "negative_fcf": "neigiamas FCF",
+    "net_loss": "grynasis nuostolis (TTM)",
+    "net_debt_over_3x_fcf": "grynoji skola > 3x FCF",
+}
+
+
+def stability_risks(fu, m):
+    """Pure. Codes of STABILITY_LT that apply; a missing input adds nothing (and is not a pass either)."""
+    out = []
+    if not fu:
+        return out
+    eq = fu.get("equity")
+    if eq is not None and eq < 0:
+        out.append("negative_equity")
+    if (m.get("debt_to_equity") or 0) > 2:
+        out.append("high_leverage")
+    ic = m.get("interest_cover")
+    if ic is not None and ic < 1.5:
+        out.append("thin_interest_cover")
+    cr = m.get("current_ratio")
+    if cr is not None and cr < 1:
+        out.append("low_liquidity")
+    fcf = m.get("fcf")
+    if fcf is not None and fcf < 0:
+        out.append("negative_fcf")
+    if fu.get("net_income") is not None and fu["net_income"] < 0:
+        out.append("net_loss")
+    debt, cash = fu.get("debt"), fu.get("cash")
+    if debt is not None and cash is not None and fcf and fcf > 0 and debt - cash > 3 * fcf:
+        out.append("net_debt_over_3x_fcf")
+    return out
 SHORT = {"earnings_yield": "E/P", "fcf_yield": "FCF/P", "book_to_price": "B/P", "sales_to_price": "S/P",
          "ebit_to_ev": "EBIT/EV", "dividend_yield": "Div. pajam.", "payout_ratio": "Išmokų dalis",
          "fcf_dividend_cover": "FCF/div.", "dividend_growth": "Div. augimas", "dividend_years": "Metai su div.",
@@ -178,6 +220,9 @@ def build_rows(symbols, pxdocs, sym_cik, factdocs, last, prof, bottom, sics=None
             "market_cap_note": (why[0] if why else None) if fu else "no SEC facts",
             "name": (fd or {}).get("name"), "cik": cik, "sic": sic, "financial": fin,
             "metrics": {x: m.get(x) for x in list(ir.DIRECTION) + ["payer", "piotroski_read", "fcf"]},
+            "price_to_sales": (1.0 / m["sales_to_price"]) if m.get("sales_to_price") else None,
+            "data_flags": ir.data_flags(fu, last, why[0] if why else None),
+            "stability_risks": stability_risks(fu, m) if not fin else [],
             "dividend_source": "Yahoo dividend events, last 365 days / close" if m.get("payer") is not None else None,
             "sources": None if not fu else {
                 "source": "SEC XBRL company facts (10-K/10-Q), filed by %s" % last,
@@ -202,7 +247,8 @@ def build_rows(symbols, pxdocs, sym_cik, factdocs, last, prof, bottom, sics=None
 def table(rows, cat, key, scan, plain=False):
     hdr = ["#", "Ticker", "Kaina", "Rinkos vertė", "Kritimas nuo 3 m. max", "Atgauta kritimo dalis",
            "BOTTOM_REVERSAL"] + ["%s%s" % (SHORT[m], " (rikiavimas)" if m == key else "") for m in SHOW[cat]] + \
-        ["F-score", "Ataskaita (TTM iki)"]
+        (["P/S"] if cat == "VALUE" else []) + ["F-score", "Ataskaita (TTM iki)"] + \
+        (["Finansinio stabilumo rizika"] if cat == "QUALITY" else []) + ["Duomenų patikra"]
     body = []
     for n, r in enumerate(rows, 1):
         s, m = r["stage"], r["metrics"]
@@ -214,8 +260,13 @@ def table(rows, cat, key, scan, plain=False):
                      "taip" if s["bottom_reversal_match"] else "ne"] +
                     [("netaikoma (fin.)" if r.get("financial") and x in ir.NOT_FOR_FINANCIALS else fmt(x, m.get(x)))
                      for x in SHOW[cat]] +
+                    (["n/a" if not r.get("price_to_sales") else "%.2f" % r["price_to_sales"]] if cat == "VALUE"
+                     else []) +
                     [fmt("piotroski", m.get("piotroski")),
-                     ((r.get("sources") or {}).get("ttm_period_end") or {}).get("revenue") or "n/a"])
+                     ((r.get("sources") or {}).get("ttm_period_end") or {}).get("revenue") or "n/a"] +
+                    (["; ".join(STABILITY_LT[x] for x in r.get("stability_risks") or []) or
+                      ("netaikoma (fin.)" if r.get("financial") else "nepastebėta")] if cat == "QUALITY" else []) +
+                    ["; ".join(ir.FLAG_LT[x] for x in r.get("data_flags") or []) or "-"])
     if plain:
         return ["  " + "  ".join(str(c) for c in b) for b in body]
     return scan.md_table(hdr, body)
@@ -259,6 +310,8 @@ def cmd_invest(a, scan, bottom):
                       "with_key": sum(1 for r in allv if r["metrics"].get(key) is not None),
                       "fallen_members": len(fallen),
                       "order": [r["symbol"] for r in allv], "fallen_order": [r["symbol"] for r in fallen]}
+        if cat == "DIVIDEND":
+            lists[cat]["yield_order"] = [r["symbol"] for r in order(rows, cat, "dividend_yield")]
     doc = {"created_by": "trader-scanner", "created_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "mode": "invest",
            "last_session": last.isoformat(), "profile": INVEST_PROFILE, "counts": counts,
            "price_errors": len(perr), "rows": rows, "lists": lists, "labels_lt": ir.LABEL_LT,
@@ -280,6 +333,10 @@ def cmd_invest(a, scan, bottom):
         print("Po kritimo (>= %.0f %% žemiau 3 m. maksimumo): %d; rikiavimas: %s." % (
             fallen_dd, li["fallen_members"], li["fallen_key_label"]))
         print("\n".join(table([by[s] for s in li["fallen_order"][:a.show]], cat, li["fallen_key"], scan, a.plain)))
+        if cat == "DIVIDEND":
+            print("Tik palyginimui, pagal dividendų pajamingumą (istoriškai NE pranašumas; žr. pagrindimą):")
+            print("\n".join(table([by[s] for s in li["yield_order"][:a.show]], cat, "dividend_yield", scan,
+                                   a.plain)))
     if not a.no_write:
         print("\nWrote %s (%.0f s)." % (a.out, time.time() - t0))
     print(doc["note"])
