@@ -45,6 +45,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import scan  # noqa: E402
+import av_data as av
 import bottom_data as bd  # noqa: E402
 
 BOTTOM_PROFILE = {
@@ -61,7 +62,10 @@ BOTTOM_PROFILE = {
     "grid": {"drawdown_pct": [15, 20, 30, 40, 50], "stabilization_weeks": [1, 2, 4, 8]},
     "hold_sessions": 105,
     # the order's R:R to the nearest support: risk is at least this many ATR(14) (0 = the raw distance)
-    "ranking": {"rr_min_risk_atr": 0.0, "atr_sessions": 14},
+    "ranking": {"rr_min_risk_atr": 0.0, "atr_sessions": 14,
+                # "rr_nearest" (approved): R:R to the nearest support; "near_support_atr" (tested, not approved):
+                # the distance to the nearest support in ATR, smallest first
+                "key": "rr_nearest"},
 }
 SIGNALS = [("weekly_ma10", "weekly close above 10-week MA"),
            ("weekly_higher_low", "weekly higher low"),
@@ -71,7 +75,7 @@ SIGNAL_LABEL = dict(SIGNALS)
 FLAGS = [("revenue_down", "revenue TTM down"), ("net_loss", "net loss TTM"),
          ("fcf_negative", "free cash flow TTM negative"), ("debt_up", "debt up from a year earlier")]
 RANK_RULE = ("most reversal signs first, then the fewest known fundamental red flags (then the fewest missing), "
-             "then the largest reward:risk to the first target with the risk to the nearest support (at least rr_min_risk_atr x ATR; the R:R to the base low is shown too), then the most dollars traded, then the ticker")
+             "then the largest reward:risk to the first target with the risk to the nearest support (at least rr_min_risk_atr x ATR; the R:R to the base low and to the support under the day's low are shown), then the most dollars traded, then the ticker")
 HORIZONS = (2, 3, 5, 20, 40, 60, 105)
 DEFAULT_SPLIT = "2023-01-01"
 NOTE = ("A scan is a list of charts that match a rule, not a list of stocks to buy. Levels are rules, "
@@ -407,7 +411,16 @@ def stage(ch, i, f):
                for k in range(i - n_atr + 1, i + 1)]
         atr = sum(trs) / n_atr
     floor_k = float(rk.get("rr_min_risk_atr", 0.0))
-    risk = (c - sup) if sup is not None and c > sup else None
+    # the support the order's R:R uses: the nearest level under the session's LOW. A level at or above the low was
+    # already traded through that session (a stop there sits inside the day's range and the R:R has no meaning);
+    # then the next level down is used, or the base low when there is none. The nearest level is shown as well.
+    low_i = ch.bars[i]["l"]
+    under = [x["level"] for x in ch.levels_at(i) if x["level"] < low_i]
+    sup_rr = scan._floor2(under[-1]) if under else f["invalidation"]
+    sup_rr_kind = "level" if under else "base_low"
+    sup_tested = sup is not None and sup >= low_i
+    rr_defined = (t1 - c) / (c - sup_rr) if t1 is not None and sup_rr is not None and c > sup_rr else None
+    risk = (c - sup) if sup is not None and c > sup else None          # the approved order: nearest support
     if risk is not None and floor_k > 0 and atr:
         risk = max(risk, floor_k * atr)
     rr_rank = (t1 - c) / risk if t1 is not None and risk else None
@@ -425,7 +438,9 @@ def stage(ch, i, f):
             "rr_old": f["reward_risk"], "rr_new": rr_new, "rr_rank": rr_rank,
             "atr": atr, "atr_pct": atr / c * 100 if atr else None,
             "risk_support_atr": (c - sup) / atr if atr and sup is not None and c > sup else None,
-            "reward": (t1 - c) if t1 is not None else None}
+            "reward": (t1 - c) if t1 is not None else None,
+            "support_rr": sup_rr, "support_rr_kind": sup_rr_kind, "support_tested_today": sup_tested,
+            "risk_support_rr_pct": up(sup_rr), "rr_defined": rr_defined}
 
 
 def matches(f, prof, drawdown_pct=None, weeks=None):
@@ -639,18 +654,23 @@ def add_stage(row, ch, f, bars):
         if st["local_low_week"] is not None else None
     row["stage"]["reward_risk_to_support"] = _r(st["rr_new"])
     row["stage"]["rr_rank"] = _r(st["rr_rank"], 4)
+    row["stage"]["support_rr"] = st["support_rr"]
     return row
 
 
-def rank(rows):
+def rank(rows, key_name="rr_nearest"):
     def key(r):
         fu = r.get("fundamentals") or {}
         ok = fu.get("status") == "ok"
         flags = len(fu.get("flags", [])) if ok else len(FLAGS)
         missing = len(fu.get("missing", [])) if ok else len(FLAGS)
         st_ = r.get("stage") or {}
-        rr = st_.get("rr_rank")
-        rr = rr if rr is not None else -math.inf
+        if key_name == "near_support_atr":
+            d = st_.get("risk_support_atr")
+            rr = -d if d is not None else -math.inf
+        else:
+            rr = st_.get("rr_rank")
+            rr = rr if rr is not None else -math.inf
         return (-len(r["signals"]), flags if ok else 0, missing, -rr, -r["dollar_volume"], r["symbol"])
     # with no fundamentals for anyone, the fundamentals keys are equal for all and drop out
     rows.sort(key=key)
@@ -728,14 +748,18 @@ def _enrich(rows, ddata, now, last, a, prof):
     offline = bool(a.offline)
     cache = None if (a.no_cache or offline) else bd.DayCache(a.cache_dir, last.isoformat())
     vfile = bd.load_valuation(getattr(a, "valuation", None))
+    avs = av.Store(os.path.join(a.cache_dir, "av"))
     need_yf = [r["symbol"] for r in rows if (r.get("fundamentals") or {}).get("status") != "ok"
                or (r.get("fundamentals") or {}).get("shares") is None]
-    yf = {} if offline else bd.fetch_yahoo_fundamentals(need_yf, last, cache, a.pause, a)
+    yf = {} if offline else bd.fetch_yahoo_fundamentals(need_yf, last, cache, a.pause, a, a.workers)
+    syms = [r["symbol"] for r in rows]
+    profs = bd.parallel_map(lambda s_: bd.profile_and_news(s_, cache, 0, offline=a.extra_offline), syms, a.workers,
+                            a, "class and headlines", 50) if (a.extra_offline or not offline) else {}
+    evs = {} if offline else bd.parallel_map(lambda s_: bd.events(s_, cache), syms, a.workers, a, "dividends", 50)
     for k, r in enumerate(rows):
         sym = r["symbol"]
-        prof_doc = bd.profile_and_news(sym, cache, a.pause, offline=a.extra_offline) if (
-            a.extra_offline or not offline) else {"class": "unknown", "longname": None, "headlines": [],
-                                                  "errors": ["offline: not checked"]}
+        prof_doc = profs[sym] if sym in profs else {"class": "unknown", "longname": None, "headlines": [],
+                                                    "errors": ["offline: not checked"]}
         r["security_class"] = prof_doc.get("class") or "unknown"
         r["name"] = prof_doc.get("longname")
         r["industry"] = prof_doc.get("industry")
@@ -748,7 +772,7 @@ def _enrich(rows, ddata, now, last, a, prof):
         if offline:
             ev = prof_doc.get("events") or {"dividends": [], "splits": [], "error": "offline: not checked"}
         else:
-            ev = bd.events(sym, cache)
+            ev = evs[sym]
         r["splits"] = ev.get("splits") or []
         if ev.get("error"):
             r["dividend_check"] = None
@@ -764,7 +788,11 @@ def _enrich(rows, ddata, now, last, a, prof):
             r["fundamentals"]["shares"] = yf[sym]["shares"]          # SEC numbers, Yahoo's share count
             r["fundamentals"]["shares_date"] = yf[sym].get("shares_date")
         r["valuation"] = {k_: (_r(v) if isinstance(v, float) else v) for k_, v in bd.valuation(
-            r["close"], r.get("fundamentals"), vfile.get(sym.upper())).items()}
+            r["close"], r.get("fundamentals"), vfile.get(sym.upper()) or av.valuation_row(avs, sym)).items()}
+        avrow = None if sym.upper() in vfile else av.valuation_row(avs, sym)
+        if avrow:
+            r["valuation"]["source_peg"] = avrow["peg"]
+            r["valuation"]["extra"] = avrow["extra"]
         if r["valuation"]["upside_target_pct"] is not None:
             r["stage"]["upside_target_pct"] = r["valuation"]["upside_target_pct"]
         if a is not None and (k + 1) % 50 == 0:
@@ -817,6 +845,43 @@ def table(rows, plain=False):
     return scan.md_table(hdr, body)
 
 
+def run_av(rows, a, today):
+    """Alpha Vantage's daily share for the matches, best first (signals, then the order's R:R). Never a filter."""
+    key, limit, refresh = av.settings(a.config)
+    if a.offline or getattr(a, "no_av", False):
+        return {"status": "skipped"}
+    if not key:
+        return {"status": "no_key"}
+    order = sorted(rows, key=lambda r: (-len(r["signals"]), -((r.get("stage") or {}).get("rr_rank") or -1e18),
+                                        -r["dollar_volume"], r["symbol"]))
+    store = av.Store(os.path.join(a.cache_dir, "av"))
+    res = av.collect([r["symbol"] for r in order], store, today, key, limit, refresh,
+                     progress=lambda m: scan.progress(a, m))
+    res.update(av.coverage(store, [r["symbol"] for r in rows], today, refresh), status="ok")
+    return res
+
+
+def cmd_av(a):
+    """Collect today's Alpha Vantage share for the candidates of an existing bottom.json (no new scan)."""
+    with open(a.bottom, encoding="utf-8") as fh:
+        doc = json.load(fh)
+    syms = [r["symbol"] for r in doc.get("hits", []) + doc.get("deals", []) + doc.get("invalidated", [])]
+    key, limit, refresh = av.settings(a.config)
+    if not key:
+        print("No Alpha Vantage key: set ALPHA_VANTAGE_KEY or alpha_vantage_key in %s. Nothing asked." % a.config)
+        return 0
+    today = scan.to_eastern(scan.parse_now(a.now)).date()
+    store = av.Store(os.path.join(a.cache_dir, "av"))
+    res = av.collect(syms, store, today, key, limit, refresh, progress=lambda m: scan.progress(a, m))
+    cov = av.coverage(store, syms, today, refresh)
+    print("Alpha Vantage: asked %d, stored %d%s; %d of %d candidates have data (%d fresher than %d days); "
+          "%d requests left today.%s" % (res["asked"], res["stored"], " (the daily limit was reached)" if
+                                         res["limit_hit"] else "", cov["with_data"], cov["candidates"], cov["fresh"],
+                                         refresh, res["budget_left"],
+                                         (" Errors: %s." % ", ".join(sorted(res["errors"]))) if res["errors"] else ""))
+    return 0
+
+
 def session_now(meta, now, last):
     """Yahoo's live price and volume when they belong to a session after the last complete one (today's,
     still running): shown apart, never used for the rule, the levels or R4. None otherwise."""
@@ -838,7 +903,8 @@ def stage_table(rows, plain=False):
     """Stage, what is left, risk and valuation for the same rows (shown, never a filter)."""
     hdr = ["#", "Ticker", "Long-term low (rise)", "Local low (rise)", "Recovered of the fall",
            "Upside: weekly R / monthly R / 52w high / cycle high / target", "Risk: support / base low",
-           "R:R old / to support (order)", "Risk to support in ATR", "P/E TTM / P/FCF", "Fwd P/E / EPS 5y / PEG"]
+           "R:R base low / nearest support (order) / under the day's low", "Support under the day's low (risk; nearest)",
+           "P/E TTM / P/FCF", "Fwd P/E / EPS 5y / PEG"]
     body = []
     for r in rows:
         s = r.get("stage") or {}
@@ -850,18 +916,25 @@ def stage_table(rows, plain=False):
         upc = " / ".join(_pcs(s.get(k)) for k in ("upside_weekly_pct", "upside_monthly_pct", "upside_52w_high_pct",
                                                     "upside_cycle_high_pct", "upside_target_pct"))
         rk = "%s / %s" % (_pcs(s.get("risk_support_pct")), _pcs(s.get("risk_base_pct")))
-        rr = "%s / %s" % ("n/a" if s.get("rr_old") is None else "%.2f" % s["rr_old"],
-                          "n/a" if s.get("rr_new") is None else "%.2f" % s["rr_new"])
-        if s.get("rr_rank") is not None and s.get("rr_new") is not None and abs(s["rr_rank"] - s["rr_new"]) > 0.005:
-            rr += " (%.2f)" % s["rr_rank"]
-        ra = "n/a" if s.get("risk_support_atr") is None else "%.2f" % s["risk_support_atr"]
-        if s.get("risk_support_atr") is not None and s["risk_support_atr"] < 0.5:
-            ra += " (close on support: R:R large by construction)"
+        f2 = lambda x: "n/a" if x is None else "%.2f" % x
+        near = f2(s.get("rr_new"))
+        if s.get("support_tested_today") or (s.get("risk_support_atr") is not None and s["risk_support_atr"] < 0.5):
+            near = "undefined (on support)"
+        rr = "%s / %s / %s" % (f2(s.get("rr_old")), near, f2(s.get("rr_defined")))
+        ra = "%s %s (%s)" % (scan._p(s["support_rr"]) if s.get("support_rr") is not None else "n/a",
+                             "base low" if s.get("support_rr_kind") == "base_low" else "",
+                             _pcs(s.get("risk_support_rr_pct")))
+        if s.get("support_tested_today"):
+            ra += "; nearest %s traded through today" % scan._p(r["support"])
+        elif s.get("risk_support_atr") is not None:
+            ra += "; nearest %.2f ATR" % s["risk_support_atr"]
         pe = "%s / %s" % ("n/a" if v.get("pe_ttm") is None else "%.1f" % v["pe_ttm"],
                           "n/a" if v.get("p_fcf") is None else "%.1f" % v["p_fcf"])
         fw = "%s / %s / %s" % ("n/a" if v.get("forward_pe") is None else "%.2f" % v["forward_pe"],
                                "n/a" if v.get("eps_next_5y_pct") is None else "%.2f%%" % v["eps_next_5y_pct"],
                                "n/a" if v.get("peg") is None else "%.2f" % v["peg"])
+        if v.get("peg") is None and v.get("source_peg") is not None:
+            fw += " (AV PEG %.2f)" % v["source_peg"]
         body.append((r.get("rank") or "-", scan.ticker_link(r["symbol"]), lt, lo,
                      _pcs(s.get("recovered_pct"), False), upc, rk, rr, ra, pe, fw))
     if plain:
@@ -884,7 +957,7 @@ def cmd_bottom(a):
     if data is None:
         scan.progress(a, "Stage 1: daily closes for %s symbols (spark, cache %s)..."
                       % ("{:,}".format(len(symbols)), "on" if cache else "off"))
-        data, failed = scan.fetch_spark(symbols, "1y", "1d", a.pause, a, cache=cache)
+        data, failed = bd.fetch_spark_parallel(symbols, "1y", "1d", cache, a.workers, a)
     liquid, c1 = [], {"fetched": 0, "illiquid": 0, "old_close": 0, "volume_from_bars": 0}
     for sym in symbols:
         s = data.get(sym)
@@ -912,7 +985,7 @@ def cmd_bottom(a):
     else:
         scan.progress(a, "Stage 2: v8 daily charts (%s) for %s liquid charts (one request each, cache %s)..."
                       % (a.range, "{:,}".format(len(liquid)), "on" if cache else "off"))
-        ddata, dfailed, stopped = scan.fetch_daily_charts(liquid, a.range, a.pause, cache, a, label="v8 " + a.range)
+        ddata, dfailed, stopped = bd.fetch_charts_parallel(liquid, a.range, cache, a.workers, a, label="v8 " + a.range)
     rows, reasons, nfail2 = [], {}, 0
     for sym in liquid:
         if sym not in ddata:
@@ -948,6 +1021,7 @@ def cmd_bottom(a):
         if live:
             live["pct_vs_last_close"] = round((live["price"] / r["close"] - 1) * 100, 2)
         r["session_now"] = live
+    a._av = run_av(rows, a, scan.to_eastern(now).date())
     _enrich(rows, ddata, now, last, a, prof)
     # pre-market (stage 3), as in swing
     day, cutoff, pm_note, pmdata = None, None, "", None
@@ -971,7 +1045,7 @@ def cmd_bottom(a):
             pm_note = "the daily bars end %s, not the session before %s: pre-market not compared" % (last, day)
             pmdata = None
     _pm(rows, pmdata, day, cutoff, prof)
-    hits, invalidated = rank(rows)
+    hits, invalidated = rank(rows, (prof.get("ranking") or {}).get("key", "rr_nearest"))
     deals = deals_apart(rows)
     fund_ok = sum(1 for r in rows if (r.get("fundamentals") or {}).get("status") == "ok"
                   and (r.get("fundamentals") or {}).get("source") != bd.SOURCE_YAHOO_FUND)
@@ -981,7 +1055,7 @@ def cmd_bottom(a):
                day, cutoff.strftime("%H:%M"))) if pmdata is not None else ""),
            "premarket_checked": pmdata is not None, "premarket_note": pm_note or None,
            "universe": len(symbols), "liquid": len(liquid), "failed": len(symbols) - c1["fetched"] + nfail2,
-           "unchecked": len(stopped), "matched": len(rows), "volume_from_bars": c1["volume_from_bars"], "fundamentals_ok": fund_ok,
+           "unchecked": len(stopped), "matched": len(rows), "alpha_vantage": getattr(a, "_av", None), "volume_from_bars": c1["volume_from_bars"], "fundamentals_ok": fund_ok,
            "fundamentals_note": None if ua or a.sec_offline else
            "no SEC User-Agent: set sec_user_agent in trader/config.json (your name and email) or SEC_USER_AGENT",
            "source": "yahoo spark 1d 1y (stage 1), v8 chart 1d %s (stage 2), SEC XBRL company facts, "
@@ -1021,6 +1095,14 @@ def cmd_bottom(a):
         fund_ok, len(rows), sum(1 for r in rows if (r.get("fundamentals") or {}).get("source") == bd.SOURCE_YAHOO_FUND
                                 and r["fundamentals"].get("status") == "ok"),
         "" if ua or a.sec_offline else " " + doc["fundamentals_note"] + "."))
+    avd = doc.get("alpha_vantage") or {}
+    if avd.get("status") == "ok":
+        print("Alpha Vantage (forward P/E, target, its own PEG): asked %d today, %d of %d candidates have data, "
+              "%d requests left today%s." % (avd["asked"], avd["with_data"], avd["candidates"], avd["budget_left"],
+                                             "; the daily limit was reached" if avd["limit_hit"] else ""))
+    elif avd.get("status") == "no_key":
+        print("Alpha Vantage: no key (ALPHA_VANTAGE_KEY or alpha_vantage_key in trader/config.json); forward P/E, "
+              "target and PEG n/a unless --valuation gives them.")
     print("Pre-market: %s." % ("at %s ET" % cutoff.strftime("%H:%M") if pmdata is not None else
                                "not checked: " + (pm_note or "nothing to check")))
     print("Order: %s." % RANK_RULE)
@@ -1273,6 +1355,9 @@ def add_parsers(sub, common, swing_common):
     p.add_argument("--config", default="trader/config.json")
     p.add_argument("--at", help="cut the pre-market clock at this New York time, HH:MM")
     p.add_argument("--extra-offline", metavar="DIR", help="SYM.json profiles (class, headlines, events) for replays")
+    p.add_argument("--no-av", action="store_true", help="do not ask Alpha Vantage today (stored answers still shown)")
+    p.add_argument("--workers", type=int, default=bd.WORKERS, help="parallel Yahoo requests (%d; 1 = one at a time)"
+                   % bd.WORKERS)
     p.add_argument("--valuation", metavar="FILE", help="optional CSV/JSON: symbol, forward_pe, eps_next_5y_pct, "
                                                        "target_price, pe, peg, source, as_of (shown, never a filter)")
     p = sub.add_parser("bottom-research", help="BOTTOM_REVERSAL refinements: trade-level walk-forward with costs, "
@@ -1282,6 +1367,13 @@ def add_parsers(sub, common, swing_common):
     p.set_defaults(out="trader/bottom-research.json", range="10y")
     p.add_argument("--horizons", default="5,20,60,105")
     p.add_argument("--split", default=DEFAULT_SPLIT)
+    p = sub.add_parser("bottom-av", help="BOTTOM_REVERSAL: today's Alpha Vantage share for the candidates of "
+                                         "trader/bottom.json (daily limit, store kept across days)")
+    p.add_argument("--bottom", default="trader/bottom.json")
+    p.add_argument("--config", default="trader/config.json")
+    p.add_argument("--cache-dir", default="trader/cache")
+    p.add_argument("--now")
+    p.add_argument("--quiet", action="store_true")
     p = sub.add_parser("bottom-stage", help="BOTTOM_REVERSAL: how far into the turn (quintiles) and old vs new "
                                             "R:R ranking, train vs test")
     common(p, 5.0, 1000000)
@@ -1305,4 +1397,4 @@ def add_parsers(sub, common, swing_common):
     import bottom_research as br
     br.scan, br.bottom = scan, sys.modules[__name__]
     return {"bottom": cmd_bottom, "bottom-history": cmd_history, "report": cmd_report,
-            "bottom-research": br.cmd_research, "bottom-stage": br.cmd_stage}
+            "bottom-research": br.cmd_research, "bottom-stage": br.cmd_stage, "bottom-av": cmd_av}

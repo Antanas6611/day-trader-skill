@@ -1148,6 +1148,12 @@ def last_complete_session(now_utc):
     return prev_trading_day(d)
 
 
+def _meta_after(meta, last_session):
+    """True when Yahoo's regularMarketTime is in a session after the last complete one (today's, running)."""
+    t = meta.get("regularMarketTime")
+    return bool(t) and ts_to_eastern(t).date() > last_session
+
+
 def swing_stage1(data, symbols, now_utc, min_price, min_volume, prof):
     """Pure. Spark daily closes -> (candidates [{symbol, setups, ...}], counts)."""
     expected = last_complete_session(now_utc)
@@ -1166,7 +1172,12 @@ def swing_stage1(data, symbols, now_utc, min_price, min_volume, prof):
         if price is None and bars:
             price = bars[-1][1]
         vol = meta.get("regularMarketVolume")
-        if price is None or price < min_price or (min_volume > 0 and (vol is None or vol < min_volume)):
+        # while a session runs Yahoo's price and volume are today's so far: the floors use the last complete
+        # bar instead (its close here, its volume on the v8 bar in stage 2), so a thin morning empties nothing
+        live = _meta_after(meta, expected)
+        if live and bars and bars[-1][0] == expected:
+            price, vol = bars[-1][1], None
+        if price is None or price < min_price or (min_volume > 0 and not live and (vol is None or vol < min_volume)):
             counts["illiquid"] += 1
             continue
         if len(bars) < need:
@@ -1180,7 +1191,7 @@ def swing_stage1(data, symbols, now_utc, min_price, min_volume, prof):
         tags, nums, context = swing_setups(closes, prof)
         if tags:
             cands.append({"symbol": sym, "setups": tags, "close": closes[-1],
-                          "dollar_volume": closes[-1] * (vol or 0)})
+                          "dollar_volume": closes[-1] * (vol or 0), "volume_from_bars": bool(live)})
     cands.sort(key=lambda x: (-x["dollar_volume"], x["symbol"]))
     counts["candidates"] = len(cands)
     return cands, counts
@@ -2001,6 +2012,7 @@ def cmd_swing(a):
     nfailed1 = len(symbols) - c1["fetched"]
     # stage 2: every candidate (or --max-confirm), the v8 daily chart
     todo = [x["symbol"] for x in cands]
+    cand_live = {x["symbol"]: x.get("volume_from_bars") for x in cands}
     if a.max_confirm and len(todo) > a.max_confirm:
         unchecked = todo[a.max_confirm:]
         todo = todo[:a.max_confirm]
@@ -2026,6 +2038,9 @@ def cmd_swing(a):
             continue
         if not bars or bars[-1]["date"] != last_session:
             reasons["old_close"] = reasons.get("old_close", 0) + 1
+            continue
+        if cand_live.get(sym) and a.min_volume > 0 and (bars[-1]["v"] or 0) < a.min_volume:
+            reasons["illiquid"] = reasons.get("illiquid", 0) + 1     # the last complete bar, not today's part
             continue
         row, why = swing_levels(bars, prof, a.min_price, 0)
         if row is None:

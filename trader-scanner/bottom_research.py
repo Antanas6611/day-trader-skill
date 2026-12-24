@@ -363,6 +363,7 @@ def stage_records(charts, prof, horizons=STAGE_HORIZONS, min_price=5.0, min_volu
                          "dv": b["c"] * (b["v"] or 0), "out": out, "reward": st["reward"],
                          "risk_sup": (f["close"] - f["support"]) if f["support"] is not None and
                          f["close"] > f["support"] else None, "atr": st["atr"],
+                         "rr_defined": st["rr_defined"],
                          **{k: st[k] for k in STAGE_METRICS}})
     return recs
 
@@ -432,6 +433,10 @@ def ranking(recs, split, top=10, horizons=STAGE_HORIZONS, cost=0.2):
             "new": lambda r: (-r["signals"], -(r["rr_new"] if r["rr_new"] is not None else -inf), -r["dv"], r["sym"])}
     for k in ATR_FLOORS:
         keys["new_atr%s" % k] = floored(k)
+    keys["near_support_atr"] = lambda r: (-r["signals"], (r["risk_sup"] / r["atr"]) if (
+        r["risk_sup"] is not None and r["atr"]) else inf, -r["dv"], r["sym"])
+    keys["new_under_low"] = lambda r: (-r["signals"], -(r["rr_defined"] if r["rr_defined"] is not None else -inf),
+                                       -r["dv"], r["sym"])
     res = {}
     for period in ("train", "test"):
         ds = [d for d in days if (d < split) == (period == "train")]
@@ -501,7 +506,7 @@ def cmd_stage(a):
                 print("  Q%d %s" % (k, cell(s)))
     for key in sorted(k for k in rk if "|" in k and k.split("|")[1].isdigit()):
         print("\nRanking %s, top %d a week (old = R:R to base low, new = R:R to nearest support):" % (key, a.top))
-        for k in ["old", "new"] + ["new_atr%s" % x for x in ATR_FLOORS] + ["all"]:
+        for k in ["old", "new"] + ["new_atr%s" % x for x in ATR_FLOORS] + ["new_under_low", "near_support_atr", "all"]:
             print("  %-10s %s" % (k, cell(rk[key][k])))
     print("\nNew top 10 with the risk to support under half an ATR: train %s%%, test %s%%." % (
         rk["train|new_top_risk_under_half_atr_pct"], rk["test|new_top_risk_under_half_atr_pct"]))

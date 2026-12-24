@@ -469,9 +469,8 @@ def yahoo_fundamentals(raw, as_of):
             "latest_vs_year_ago_q": improving, "flags": flags, "missing": missing, "series": m}
 
 
-def fetch_yahoo_fundamentals(symbols, as_of, cache, pause=0.3, a=None):
-    out = {}
-    for k, sym in enumerate(symbols):
+def fetch_yahoo_fundamentals(symbols, as_of, cache, pause=0.3, a=None, workers=None):
+    def one(sym):
         raw = cache.get("yfund3", sym) if cache else None
         if raw is None:
             try:
@@ -480,15 +479,10 @@ def fetch_yahoo_fundamentals(symbols, as_of, cache, pause=0.3, a=None):
                 if cache:
                     cache.put("yfund3", sym, raw)
             except (scan.ScanError, ValueError, KeyError) as e:
-                out[sym] = {"status": "error", "source": SOURCE_YAHOO_FUND, "error": str(e)}
-                continue
-            time.sleep(pause)
+                return {"status": "error", "source": SOURCE_YAHOO_FUND, "error": str(e)}
         parsed = {tuple(key.split("|")): [tuple(p) for p in v] for key, v in raw.items()}
-        out[sym] = yahoo_fundamentals(parsed, as_of) if parsed else {
-            "status": "no_data", "source": SOURCE_YAHOO_FUND}
-        if a is not None and (k + 1) % 50 == 0:
-            scan.progress(a, "  Yahoo fundamentals: %d of %d" % (k + 1, len(symbols)))
-    return out
+        return yahoo_fundamentals(parsed, as_of) if parsed else {"status": "no_data", "source": SOURCE_YAHOO_FUND}
+    return parallel_map(one, list(symbols), WORKERS if workers is None else workers, a, "Yahoo fundamentals", 50)
 
 
 # ---------------------------------------------------------------- valuation (shown, never a filter)
@@ -561,3 +555,103 @@ def valuation(close, fund, file_row):
     out["target_price"] = f.get("target_price")
     out["upside_target_pct"] = (f["target_price"] / close - 1) * 100 if f.get("target_price") else None
     return out
+
+
+# ---------------------------------------------------------------- parallel requests (BOTTOM_REVERSAL only)
+
+import concurrent.futures as _cf
+import threading as _th
+
+WORKERS = 6           # parallel requests; 400 v8 charts at 6 gave 11 a second and no 429 (2026-12-24)
+MAX_429 = 6           # stop launching new requests after this many 429 failures in a row
+
+
+def parallel_map(fn, items, workers=WORKERS, a=None, label=None, every=200):
+    """{item: fn(item)} with `workers` threads; the order of the answer never depends on the timing."""
+    out = {}
+    if workers <= 1:
+        for k, x in enumerate(items):
+            out[x] = fn(x)
+            if a is not None and label and (k + 1) % every == 0:
+                scan.progress(a, "  %s: %d of %d" % (label, k + 1, len(items)))
+        return out
+    done = [0]
+    lock = _th.Lock()
+
+    def run(x):
+        r = fn(x)
+        with lock:
+            done[0] += 1
+            if a is not None and label and done[0] % every == 0:
+                scan.progress(a, "  %s: %d of %d" % (label, done[0], len(items)))
+        return x, r
+    with _cf.ThreadPoolExecutor(workers) as ex:
+        for x, r in ex.map(run, items):
+            out[x] = r
+    return out
+
+
+def fetch_charts_parallel(symbols, rng, cache, workers=WORKERS, a=None, label="v8 daily charts"):
+    """The v8 daily chart of every symbol, cache first, `workers` at a time. Yahoo's own retry (query2 then
+    query1, one backoff) runs inside each request; MAX_429 failures in a row stop new requests and the rest
+    is returned as unchecked, never made up. -> (series, failed, unchecked)."""
+    state = {"in_a_row": 0, "stop": False}
+    lock = _th.Lock()
+
+    def one(sym):
+        path = scan.chart_path(sym, rng, "1d")
+        text = cache.get(path) if cache is not None else None
+        if text is None:
+            with lock:
+                if state["stop"]:
+                    return ("unchecked", None)
+            try:
+                text = scan.yahoo_get(path)
+                with lock:
+                    state["in_a_row"] = 0
+            except scan.ScanError as e:
+                with lock:
+                    if "429" in str(e):
+                        state["in_a_row"] += 1
+                        if state["in_a_row"] >= MAX_429:
+                            state["stop"] = True
+                return ("failed", str(e))
+            if cache is not None:
+                cache.put(path, text)
+        try:
+            return ("ok", scan.parse_chart(text, sym))
+        except scan.ScanError as e:
+            return ("failed", str(e))
+    res = parallel_map(one, list(symbols), workers, a, label)
+    out = {s: v for s, (k, v) in res.items() if k == "ok"}
+    failed = {s: v for s, (k, v) in res.items() if k == "failed"}
+    unchecked = [s for s in symbols if res[s][0] == "unchecked"]
+    return out, failed, unchecked
+
+
+def fetch_spark_parallel(symbols, rng, interval, cache, workers=WORKERS, a=None):
+    """scan.fetch_spark's batches of 20, the same cache files, `workers` batches at a time."""
+    batches = [tuple(symbols[i:i + scan.SPARK_MAX]) for i in range(0, len(symbols), scan.SPARK_MAX)]
+
+    def one(batch):
+        wanted = {scan.to_yahoo(x): x for x in batch}
+        path = scan.spark_path(list(batch), rng, interval)
+        text = cache.get(path) if cache is not None else None
+        try:
+            if text is None:
+                text = scan.yahoo_get(path)
+                if cache is not None:
+                    cache.put(path, text)
+            return scan.parse_spark(text, wanted), None
+        except (scan.ScanError, ValueError) as e:
+            return None, str(e)
+    res = parallel_map(one, batches, workers, a, "spark requests", 50)
+    data, failed = {}, {}
+    for batch in batches:
+        got, err = res[batch]
+        for x in batch:
+            if got is not None and x in got:
+                data[x] = got[x]
+            else:
+                failed[x] = err or "no data from Yahoo"
+    return data, failed

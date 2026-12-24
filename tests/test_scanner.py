@@ -987,6 +987,22 @@ class SwingLevels(unittest.TestCase):
         self.assertEqual((counts["fetched"], counts["old_close"], counts["scanned"]), (2, 1, 1))
 
 
+class SwingLiveSession(unittest.TestCase):
+    def test_todays_part_volume_does_not_empty_stage_one(self):
+        """At 10:05 on Nov 5 Yahoo's volume is Nov 5 so far: stage 1 uses Nov 4's close and leaves the volume
+        floor to the complete v8 bar."""
+        now = scan.parse_now("2026-11-05 10:05")
+        live = {"regularMarketTime": ts("2026-11-05 10:04"), "regularMarketVolume": 1200, "regularMarketPrice": 3.0}
+        s = daily_series([100 + i * 0.5 for i in range(60)], meta=live)
+        cands, counts = scan.swing_stage1({"A": s}, ["A"], now, 5, 1000000, scan.load_profile())
+        self.assertEqual(counts["illiquid"], 0)
+        self.assertEqual([c["symbol"] for c in cands], ["A"])
+        self.assertTrue(cands[0]["volume_from_bars"])
+        before = daily_series([100 + i * 0.5 for i in range(60)], meta={"regularMarketVolume": 1200})
+        _, c2 = scan.swing_stage1({"A": before}, ["A"], AFTER_CLOSE, 5, 1000000, scan.load_profile())
+        self.assertEqual(c2["illiquid"], 1)                    # a complete session's volume still counts
+
+
 class SwingPremarket(unittest.TestCase):
     def test_states_and_boundaries(self):
         p = scan.load_profile()

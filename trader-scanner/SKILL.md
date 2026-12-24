@@ -23,7 +23,7 @@ description: >-
   candidates", "daily report",
   "build my watchlist", "what should I
   look at today", or at the start of a trading day before /trader-news.
-argument-hint: "[universe | daily | premarket | orb | swing | swing-history | bottom | bottom-history | bottom-research | bottom-stage | report] [--at HH:MM]"
+argument-hint: "[universe | daily | premarket | orb | swing | swing-history | bottom | bottom-history | bottom-research | bottom-stage | bottom-av | report] [--at HH:MM]"
 ---
 
 # trader-scanner
@@ -52,6 +52,7 @@ python3 "${CLAUDE_SKILL_DIR}/scan.py" bottom                         # BOTTOM_RE
 python3 "${CLAUDE_SKILL_DIR}/scan.py" bottom --drawdown-pct 40 --stabilization-weeks 2
 python3 "${CLAUDE_SKILL_DIR}/scan.py" bottom-history                 # every grid variant, train vs test -> trader/bottom-history.json
 python3 "${CLAUDE_SKILL_DIR}/scan.py" bottom --valuation trader/valuation.csv   # + forward P/E, EPS 5y, target (optional)
+python3 "${CLAUDE_SKILL_DIR}/scan.py" bottom-av                      # today's Alpha Vantage share for trader/bottom.json
 python3 "${CLAUDE_SKILL_DIR}/scan.py" bottom-stage                   # stage quintiles and old vs new R:R -> trader/bottom-stage.json
 python3 "${CLAUDE_SKILL_DIR}/scan.py" bottom-research                # refinements: trades, costs, MAE/MFE, regimes -> trader/bottom-research.json
 python3 "${CLAUDE_SKILL_DIR}/scan.py" report                         # swing + bottom top 10 -> trader/report.md
@@ -368,7 +369,16 @@ code; every number is a key of `BOTTOM_PROFILE` ("trial", override with
    forward_pe, eps_next_5y_pct, target_price, pe, peg, source, as_of) the
    forward P/E, EPS growth next 5 years, analyst target and PEG = forward P/E /
    EPS growth next 5 years (Finviz's method; a PEG in the file is shown next
-   to it). Free sources do not give analyst numbers (Yahoo quoteSummary needs
+   to it). Without the file, Alpha Vantage's OVERVIEW fills forward P/E, P/E,
+   analyst target and its own PEG (shown as "AV PEG": not the Finviz method),
+   with the fetch date (`av_data.py`). The free key allows about 25 requests a
+   day, so each run asks for the day's remaining share, best-ranked first:
+   never fetched, then the oldest past `alpha_vantage_refresh_days` (30). The
+   answers are kept across days in `trader/cache/av/`, so the coverage grows
+   run after run. Key: `ALPHA_VANTAGE_KEY` or `alpha_vantage_key` in
+   `trader/config.json` (never printed); `alpha_vantage_daily_limit` (25) for a
+   paid key; `--no-av` skips; `bottom-av` collects for an existing
+   `trader/bottom.json` without a new scan. Free sources do not give analyst numbers (Yahoo quoteSummary needs
    a crumb, FMP a higher plan), so without the file they are n/a.
 6. Pre-market state (4:05-9:30 AM ET), as in swing; a pre-market price under
    the base low is listed apart as invalidated.
@@ -381,7 +391,13 @@ While a session runs, Yahoo's price and volume are today's so far. The rule,
 the levels and R4 use only the last COMPLETE daily bar (the volume floor is
 then checked on that v8 bar in stage 2, so a thin morning never empties the
 scan); the live price, its change from the last close and today's volume are
-shown apart (`session_now`, `complete: false`).
+shown apart (`session_now`, `complete: false`). The swing mode does the same
+for its stage-1 floors (nothing else in swing changed).
+
+Speed: bottom sends its Yahoo requests `--workers` (6) at a time (spark,
+v8 charts, profiles, dividends, Yahoo fundamentals); 400 charts at 6 gave 11
+a second with no 429. Six 429s in a row stop new requests and the rest is
+listed as unchecked, never made up. `--workers 1` is the old one-at-a-time.
 
 `bottom-history` replays every variant of the grid (drawdown 15/20/30/40/50 %
 x stabilization 1/2/4/8 weeks) walk-forward on 10 years: for horizons 2, 3, 5,

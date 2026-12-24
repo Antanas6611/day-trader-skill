@@ -2,6 +2,7 @@ import datetime
 import json
 import os
 import tempfile
+import shutil
 import unittest
 
 from _load import load
@@ -309,3 +310,78 @@ class CliExtra(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AlphaVantage(unittest.TestCase):
+    def setUp(self):
+        av_data = bottom.av
+        self.av = av_data
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.store = av_data.Store(self.tmp)
+        av_data.SLEEP = lambda s: None
+        self.calls = []
+
+    def fake(self, limit_after=None):
+        def get(url):
+            self.calls.append(url)
+            if limit_after is not None and len(self.calls) > limit_after:
+                return json.dumps({"Information": "rate limit"})
+            sym = url.split("symbol=")[1].split("&")[0]
+            return json.dumps({"Symbol": sym, "ForwardPE": "19.49", "PERatio": "37.81", "PEGRatio": "None",
+                               "AnalystTargetPrice": "38.80", "LatestQuarter": "2026-09-30"})
+        return get
+
+    def test_budget_and_store_grow_coverage_day_by_day(self):
+        d1 = datetime.date(2026, 12, 24)
+        syms = ["S%d" % k for k in range(7)]
+        r = self.av.collect(syms, self.store, d1, "k123456", 3, 30, get=self.fake())
+        self.assertEqual((r["asked"], r["stored"], r["budget_left"]), (3, 3, 0))
+        r = self.av.collect(syms, self.store, d1, "k123456", 3, 30, get=self.fake())
+        self.assertEqual(r["asked"], 0)                          # the day is spent
+        r = self.av.collect(syms, self.store, d1 + datetime.timedelta(days=1), "k123456", 3, 30, get=self.fake())
+        self.assertEqual(self.calls[-3:], [self.av.URL % (s, "k123456") for s in ("S3", "S4", "S5")])  # never fetched next
+        self.assertEqual(self.av.coverage(self.store, syms, d1, 30)["with_data"], 6)
+        v = self.av.valuation_row(self.store, "S0")
+        self.assertEqual((v["forward_pe"], v["peg"], v["target_price"]), (19.49, None, 38.80))
+        self.assertIn("fetched 2026-12-24", v["source"])
+
+    def test_limit_answer_stops_the_day_and_stale_refresh(self):
+        d1 = datetime.date(2026, 12, 24)
+        r = self.av.collect(["A", "B", "C"], self.store, d1, "k123456", 25, 30, get=self.fake(limit_after=1))
+        self.assertTrue(r["limit_hit"])
+        self.assertEqual((r["stored"], r["budget_left"]), (1, 0))
+        self.assertIsNone(self.store.get("B"))                    # the limit answer is not stored as data
+        self.assertEqual(self.av.plan(["A", "B"], self.store, d1 + datetime.timedelta(days=31), 30, 5), ["B", "A"])
+        self.assertEqual(self.av.plan(["A", "B"], self.store, d1 + datetime.timedelta(days=5), 30, 5), ["B"])
+
+    def test_no_key_asks_nothing_and_placeholder_is_no_key(self):
+        r = self.av.collect(["A"], self.store, datetime.date(2026, 12, 24), None, 25, 30, get=self.fake())
+        self.assertEqual((r["asked"], self.calls), (0, []))
+        cfg = os.path.join(self.tmp, "c.json")
+        with open(cfg, "w") as fh:
+            json.dump({"alpha_vantage_key": "your key here"}, fh)
+        old = os.environ.pop("ALPHA_VANTAGE_KEY", None)
+        try:
+            self.assertIsNone(self.av.settings(cfg)[0])
+        finally:
+            if old:
+                os.environ["ALPHA_VANTAGE_KEY"] = old
+
+
+class Parallel(unittest.TestCase):
+    def test_parallel_answer_does_not_depend_on_timing(self):
+        import random as _r
+        import time as _t
+        f = lambda x: (_t.sleep(_r.random() / 200), x * x)[1]
+        self.assertEqual(bd.parallel_map(f, list(range(40)), 8), {x: x * x for x in range(40)})
+        self.assertEqual(bd.parallel_map(f, list(range(40)), 1), {x: x * x for x in range(40)})
+
+    def test_charts_429_stops_new_requests(self):
+        orig = bd.scan.yahoo_get
+        bd.scan.yahoo_get = lambda path: (_ for _ in ()).throw(bd.scan.ScanError("Yahoo answered HTTP 429 for x"))
+        try:
+            out, failed, unchecked = bd.fetch_charts_parallel(["S%d" % k for k in range(30)], "10y", None, 1)
+        finally:
+            bd.scan.yahoo_get = orig
+        self.assertEqual((len(out), len(failed), len(unchecked)), (0, bd.MAX_429, 30 - bd.MAX_429))
